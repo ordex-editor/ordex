@@ -31,13 +31,38 @@ pub(crate) fn has_exited(child: &Child) -> io::Result<bool> {
 
 /// Send SIGKILL to every process in the group that `leader` leads.
 ///
-/// `leader` must not have been reaped yet, because its id may name an unrelated
-/// group afterwards.
+/// Fails without sending anything when `leader` was already reaped, because its id
+/// may name an unrelated group by then.
 pub(crate) fn kill_process_group(leader: &Child) -> io::Result<()> {
+    // Whether the leader exited does not matter, only that it can still be waited for.
+    has_exited(leader)?;
     // SAFETY: `killpg` takes two integers and touches no memory of this process.
     let status = unsafe { libc::killpg(leader.id() as libc::pid_t, libc::SIGKILL) };
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    /// A reaped leader must be refused before any signal is sent.
+    ///
+    /// Sending the signal anyway would fail with `ESRCH` here, not `ECHILD`.
+    #[test]
+    fn test_kill_process_group_refuses_a_reaped_leader() {
+        let mut leader = Command::new("true")
+            .process_group(0)
+            .spawn()
+            .expect("start true");
+        leader.wait().expect("reap the leader");
+
+        let error = kill_process_group(&leader).expect_err("a reaped leader must be refused");
+
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
 }
