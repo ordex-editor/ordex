@@ -31,6 +31,9 @@ const SIGNAL_DIRECTORY_VARIABLE: &str = "ORDEX_FAKE_LSP_SIGNAL_DIR";
 /// File the server creates once it holds a definition request it will not answer.
 const REQUEST_PENDING_FILE: &str = "definition-pending";
 
+/// File the server creates once the editor has opened a document.
+const DOCUMENT_OPEN_FILE: &str = "document-open";
+
 /// File the helper process grows by one byte per beat for as long as it runs.
 const HELPER_HEARTBEAT_FILE: &str = "helper-heartbeat";
 
@@ -52,8 +55,8 @@ enum WedgePoint {
     /// Read until the document opens, register a watcher for every file in the
     /// workspace, then stop, so saves have somewhere to send notifications.
     WatchedFiles,
-    /// Keep reading but never answer, and announce the first definition request
-    /// so the test knows a lookup is pending.
+    /// Keep reading but never answer, and announce the opened document and the
+    /// first definition request so the test knows what reached the server.
     UnansweredDefinition,
     /// Keep reading but never answer, and exit on the first definition request,
     /// which closes the transport under that request.
@@ -199,10 +202,10 @@ fn read_until_document_open(stdin: &mut impl BufRead) -> bool {
     false
 }
 
-/// Tell the test that a definition request is now pending, when it asked to know.
-fn announce_pending_request() {
+/// Create the signal file `name` for the test, when it named a directory for it.
+fn announce(name: &str) {
     if let Some(signal_directory) = signal_directory() {
-        let _ = std::fs::write(signal_directory.join(REQUEST_PENDING_FILE), b"");
+        let _ = std::fs::write(signal_directory.join(name), b"");
     }
 }
 
@@ -256,8 +259,11 @@ fn main() {
             // Reading on until the editor closes stdin keeps every later write
             // flowing, so only the unanswered request is left pending.
             while let Some(body) = read_message(&mut stdin) {
+                if body.contains("textDocument/didOpen") {
+                    announce(DOCUMENT_OPEN_FILE);
+                }
                 if body.contains("textDocument/definition") {
-                    announce_pending_request();
+                    announce(REQUEST_PENDING_FILE);
                 }
             }
             return;

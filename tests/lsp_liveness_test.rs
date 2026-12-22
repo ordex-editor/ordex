@@ -28,6 +28,19 @@ const SIGNAL_DIRECTORY_VARIABLE: &str = "ORDEX_FAKE_LSP_SIGNAL_DIR";
 /// File the fake server creates once it holds a definition request it will not answer.
 const REQUEST_PENDING_FILE: &str = "definition-pending";
 
+/// File the fake server creates once the editor has opened a document.
+const DOCUMENT_OPEN_FILE: &str = "document-open";
+
+/// Source of the fake `cargo` that answers only once a test releases it.
+const SLOW_CARGO_SOURCE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/slow_cargo.rs");
+
+/// File the fake `cargo` keeps growing for as long as it runs.
+const CARGO_HEARTBEAT_FILE: &str = "cargo-heartbeat";
+
+/// File a test creates to let the fake `cargo` answer.
+const CARGO_RELEASE_FILE: &str = "cargo-release";
+
 /// File the fake server's helper process keeps growing for as long as it runs.
 const HELPER_HEARTBEAT_FILE: &str = "helper-heartbeat";
 
@@ -43,21 +56,21 @@ fn ordex_bin() -> &'static str {
     env!("CARGO_BIN_EXE_ordex")
 }
 
-/// Compile the fake language server into `directory` under the name Ordex looks for.
+/// Compile the fixture `source` into the program `executable`.
 ///
 /// Building it here rather than declaring a Cargo target keeps a test-only helper
 /// out of the binaries Ordex ships, and `rustc` is already required to reach this
 /// test at all.
-fn build_non_draining_server(directory: &Path) {
+fn compile_fixture(source: &str, executable: &Path) {
     let output = Command::new("rustc")
         .args(["--edition", "2024", "-o"])
-        .arg(directory.join("rust-analyzer"))
-        .arg(NON_DRAINING_SERVER_SOURCE)
+        .arg(executable)
+        .arg(source)
         .output()
         .expect("run rustc");
     assert!(
         output.status.success(),
-        "compiling the fake language server failed: {}",
+        "compiling {source} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -72,7 +85,11 @@ fn spawn_editor_against_non_draining_server(
     project: &TempTree,
     wedge_point: &str,
 ) -> PtySession {
-    build_non_draining_server(tools.path());
+    // Ordex looks the server up on `PATH` under this name.
+    compile_fixture(
+        NON_DRAINING_SERVER_SOURCE,
+        &tools.path().join("rust-analyzer"),
+    );
 
     project
         .write_file(
@@ -406,4 +423,95 @@ fn test_lookups_are_answered_after_a_crash_leaves_a_helper_running() {
             .is_ok()
     });
     assert!(reported, "a lookup must report the crashed server");
+}
+
+/// Open the editor with a `cargo` that stays silent until a test releases it.
+///
+/// Returns once the editor has painted its opening frame and `cargo` runs.
+fn spawn_editor_with_slow_cargo(tools: &TempTree, project: &TempTree) -> PtySession {
+    compile_fixture(SLOW_CARGO_SOURCE, &tools.path().join("cargo"));
+    let mut session =
+        spawn_editor_against_non_draining_server(tools, project, "unanswered_definition");
+    let heartbeat = tools.path().join(CARGO_HEARTBEAT_FILE);
+    session
+        .wait_until(Duration::from_secs(10), |snapshot| {
+            snapshot.status_line_contains("NORMAL ") && heartbeat_length(&heartbeat) > 0
+        })
+        .expect("the editor must open and ask cargo for the workspace");
+    session
+}
+
+/// The editor must answer keys while `cargo metadata` runs, however long it takes.
+///
+/// Rustup installs a missing toolchain before it runs Cargo, which takes minutes.
+/// What the editor held back meanwhile must reach the server once Cargo answers.
+#[test]
+fn test_editor_answers_keys_while_cargo_metadata_runs() {
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session = spawn_editor_with_slow_cargo(&tools, &project);
+
+    session.send_text("i").expect("send insert key");
+    session
+        .wait_until(Duration::from_secs(1), |snapshot| {
+            snapshot.status_line_contains("INSERT ")
+        })
+        .expect("editor must react to keystrokes while cargo runs");
+    session.exit_to_normal_mode(Duration::from_secs(1));
+    let document_open = tools.path().join(DOCUMENT_OPEN_FILE);
+    assert!(
+        !document_open.exists(),
+        "no server can start before its workspace is known"
+    );
+
+    std::fs::write(tools.path().join(CARGO_RELEASE_FILE), b"").expect("release cargo");
+    session
+        .wait_until(Duration::from_secs(10), |_| document_open.exists())
+        .expect("the document must reach the server once cargo has answered");
+}
+
+/// A definition asked for while `cargo metadata` runs must be looked up afterwards.
+///
+/// The overlay names what the lookup waits for, and only while it waits.
+#[test]
+fn test_lookup_waits_for_cargo_metadata_and_the_overlay_says_so() {
+    const WAITING_LINE: &str = "rust-analyzer: waiting for cargo metadata";
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session = spawn_editor_with_slow_cargo(&tools, &project);
+
+    session.send_text("gd").expect("request definition");
+    session
+        .wait_until(Duration::from_secs(10), |snapshot| {
+            snapshot.any_row_contains(WAITING_LINE)
+        })
+        .expect("the overlay must say that cargo holds the server up");
+
+    std::fs::write(tools.path().join(CARGO_RELEASE_FILE), b"").expect("release cargo");
+    let request_pending = tools.path().join(REQUEST_PENDING_FILE);
+    session
+        .wait_until(Duration::from_secs(10), |snapshot| {
+            request_pending.exists() && !snapshot.any_row_contains(WAITING_LINE)
+        })
+        .expect("the lookup must reach the server and the overlay must clear");
+}
+
+/// Quitting while `cargo metadata` runs must end both the editor and Cargo.
+#[test]
+fn test_quitting_kills_a_running_cargo_metadata() {
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session = spawn_editor_with_slow_cargo(&tools, &project);
+
+    quit_and_wait_for_exit(&mut session);
+
+    let heartbeat = tools.path().join(CARGO_HEARTBEAT_FILE);
+    let length_at_exit = heartbeat_length(&heartbeat);
+    // A surviving cargo beats many times during this pause.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        heartbeat_length(&heartbeat),
+        length_at_exit,
+        "cargo must not outlive the editor"
+    );
 }
