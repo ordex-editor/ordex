@@ -1,10 +1,12 @@
 //! Project-root detection shared by built-in language servers.
 
-pub(crate) mod rust;
+pub(crate) mod resolver;
+mod rust;
 
 use super::server::{
     LspServerDescriptor, ProjectDetection, language_for_path, supported_project_description,
 };
+use rust::RustProject;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +25,14 @@ pub(crate) struct ProjectWorkspace {
     pub(crate) root_path: PathBuf,
     pub(crate) kind: ProjectRootKind,
     pub(crate) marker_path: PathBuf,
+}
+
+/// Outcome of looking for one file's workspace on the filesystem alone.
+enum WorkspaceDetection {
+    /// The filesystem names the workspace.
+    Found(ProjectWorkspace),
+    /// Only Cargo can name the workspace that owns `manifest_path`.
+    NeedsCargo { manifest_path: PathBuf },
 }
 
 /// Failure returned when a file cannot be mapped to one reusable LSP project.
@@ -53,6 +63,14 @@ impl WorkspaceError {
         Self::UnsupportedProject {
             path,
             required_root_description: required_root_description.into(),
+        }
+    }
+
+    /// Build the failure of one attempt to inspect `manifest_path` with Cargo.
+    fn cargo_metadata(manifest_path: &Path, error: impl fmt::Display) -> Self {
+        Self::CargoMetadata {
+            manifest_path: manifest_path.to_path_buf(),
+            error: error.to_string(),
         }
     }
 }
@@ -99,11 +117,13 @@ impl fmt::Display for WorkspaceError {
 
 impl std::error::Error for WorkspaceError {}
 
-/// Resolve one file path into its canonical reusable project workspace for `server`.
-pub(crate) fn detect_workspace_for_server(
+/// Look for the workspace of one file path for `server`, without starting any process.
+///
+/// Only [`resolver::WorkspaceResolver`] calls this, since it can also ask Cargo.
+fn locate_workspace(
     path: &Path,
     server: &LspServerDescriptor,
-) -> Result<ProjectWorkspace, WorkspaceError> {
+) -> Result<WorkspaceDetection, WorkspaceError> {
     let language = language_for_path(path)
         .ok_or_else(|| WorkspaceError::UnsupportedFileType(path.to_path_buf()))?;
     if !server.supports_language(language) {
@@ -119,14 +139,22 @@ pub(crate) fn detect_workspace_for_server(
 
     // Root detection is server-specific so Rust can keep Cargo semantics while
     // Python and C-family servers follow their own marker or fallback rules.
-    let workspace = match server.project_detection() {
-        ProjectDetection::RustWorkspace => rust::detect_workspace_from_dir(start_dir)?,
+    let detection = match server.project_detection() {
+        ProjectDetection::RustWorkspace => {
+            rust::locate_project(start_dir)?.map(|project| match project {
+                RustProject::Described(workspace) => WorkspaceDetection::Found(workspace),
+                RustProject::CargoManifest(manifest_path) => {
+                    WorkspaceDetection::NeedsCargo { manifest_path }
+                }
+            })
+        }
         ProjectDetection::MarkerBased {
             markers,
             fallback_to_file_directory,
-        } => detect_marker_workspace(start_dir, markers, fallback_to_file_directory),
+        } => detect_marker_workspace(start_dir, markers, fallback_to_file_directory)
+            .map(WorkspaceDetection::Found),
     };
-    workspace.ok_or_else(|| {
+    detection.ok_or_else(|| {
         WorkspaceError::unsupported_project(canonical_path, supported_project_description(language))
     })
 }
@@ -187,6 +215,7 @@ mod tests {
         TYPESCRIPT_LANGUAGE_SERVER, YAML_LANGUAGE_SERVER,
     };
     use crate::syntax::profile::LanguageId;
+    use resolver::WorkspaceResolver;
     use std::os::unix::fs::PermissionsExt;
     use test_utils::{EnvVarGuard, TempTree, lock_process_environment};
 
@@ -213,6 +242,14 @@ mod tests {
     fn write_source(tree: &TempTree, relative: &str) -> PathBuf {
         tree.write_file(relative, "pass\n").expect("write source");
         tree.path().join(relative)
+    }
+
+    /// Resolve one path with an empty cache, waiting for Cargo when it is needed.
+    fn detect_workspace_for_server(
+        path: &Path,
+        server: &'static LspServerDescriptor,
+    ) -> Result<ProjectWorkspace, WorkspaceError> {
+        WorkspaceResolver::new().wait_for_workspace(path, server)
     }
 
     /// Return one stable fixture language for marker-based test trees.
@@ -324,8 +361,10 @@ mod tests {
         write_logging_cargo(&tree, &root, &log_path);
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
 
+        let mut resolver = WorkspaceResolver::new();
         for _ in 0..5 {
-            let workspace = detect_workspace_for_server(&path, &crate::lsp::server::RUST_ANALYZER)
+            let workspace = resolver
+                .wait_for_workspace(&path, &crate::lsp::server::RUST_ANALYZER)
                 .expect("workspace");
             assert_eq!(workspace.root_path, root);
         }
@@ -357,7 +396,10 @@ mod tests {
         write_logging_cargo(&tree, &root, &log_path);
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
 
-        detect_workspace_for_server(&path, &crate::lsp::server::RUST_ANALYZER).expect("workspace");
+        let mut resolver = WorkspaceResolver::new();
+        resolver
+            .wait_for_workspace(&path, &crate::lsp::server::RUST_ANALYZER)
+            .expect("workspace");
         // A rewritten manifest can move the workspace root, so the remembered
         // answer has to be dropped once its modification time moves.
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -366,7 +408,9 @@ mod tests {
             "[package]\nname = \"memo\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
         )
         .expect("rewrite Cargo manifest");
-        detect_workspace_for_server(&path, &crate::lsp::server::RUST_ANALYZER).expect("workspace");
+        resolver
+            .wait_for_workspace(&path, &crate::lsp::server::RUST_ANALYZER)
+            .expect("workspace");
 
         assert_eq!(
             std::fs::read_to_string(&log_path)

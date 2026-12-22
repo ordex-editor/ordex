@@ -1,9 +1,11 @@
 //! App-owned orchestration for background LSP navigation lookups.
 
 use super::configuration::LspConfigurationStore;
+use super::deferred::{DeferredRequests, LspRequest};
 use super::diagnostics::{LspDiagnostic, LspFileDiagnostics, should_ignore_update};
 use super::progress::{LspProgressEvent, ProgressTracker};
-use super::project::{WorkspaceError, detect_workspace_for_server};
+use super::project::resolver::{FinishedResolution, WorkspaceLookup, WorkspaceResolver};
+use super::project::{ProjectWorkspace, WorkspaceError};
 use super::protocol::{
     LspCodeAction, LspCompletionItem, LspPosition, LspRange, LspSignatureHelp, LspTextChange,
     LspWorkspaceEdit,
@@ -26,6 +28,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::Instant;
 
 /// One jump target shown to the editor and picker UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +120,8 @@ pub(crate) enum HoverLookupOutcome {
 pub(crate) enum SignatureHelpLookupOutcome {
     Found(LspSignatureHelp),
     NotFound,
+    /// The request never reached a server, so its text was not synced either.
+    Dropped,
     UnsupportedFile(String),
     UnsupportedProject(String),
     Unavailable(String),
@@ -150,6 +155,8 @@ pub(crate) enum CodeActionLookupOutcome {
 pub(crate) enum CompletionLookupOutcome {
     Found(Vec<LspCompletionItem>),
     NotFound,
+    /// The request never reached a server, so its text was not synced either.
+    Dropped,
     UnsupportedFile(String),
     UnsupportedProject(String),
     Unavailable(String),
@@ -299,6 +306,15 @@ struct SessionKey {
     server_id: LspServerId,
 }
 
+/// Where one request goes, as far as it is known.
+#[derive(Debug, PartialEq, Eq)]
+enum Routing {
+    /// The sessions that serve the request, in the order to try them.
+    Routed(Vec<SessionKey>),
+    /// Cargo is still resolving the workspace of `manifest_path`.
+    Pending { manifest_path: PathBuf },
+}
+
 /// Immutable snapshot of the active buffer used for a background lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LookupRequestSnapshot {
@@ -439,6 +455,10 @@ pub(crate) struct LspManager {
     session_capabilities: HashMap<SessionKey, SessionCapabilities>,
     session_event_sender: Sender<ServerSessionEvent>,
     session_event_receiver: Receiver<ServerSessionEvent>,
+    /// Finds the workspace of each file without making this thread wait.
+    resolver: WorkspaceResolver,
+    /// Requests that wait for the resolver.
+    deferred: DeferredRequests,
     configuration: Arc<LspConfigurationStore>,
     navigation_sender: Sender<NavigationLookupResult>,
     navigation_receiver: Receiver<NavigationLookupResult>,
@@ -495,6 +515,8 @@ impl LspManager {
             session_capabilities: HashMap::new(),
             session_event_sender,
             session_event_receiver,
+            resolver: WorkspaceResolver::new(),
+            deferred: DeferredRequests::default(),
             configuration,
             navigation_sender,
             navigation_receiver,
@@ -608,20 +630,143 @@ impl LspManager {
 
     /// Start one background definition lookup from the supplied editor snapshot.
     pub(crate) fn request_definition(&mut self, snapshot: NavigationRequestSnapshot) {
-        self.request_navigation(snapshot, NavigationKind::Definition);
+        self.submit(LspRequest::Navigation {
+            snapshot,
+            kind: NavigationKind::Definition,
+        });
     }
 
     /// Start one background references lookup from the supplied editor snapshot.
     pub(crate) fn request_references(&mut self, snapshot: NavigationRequestSnapshot) {
-        self.request_navigation(snapshot, NavigationKind::References);
+        self.submit(LspRequest::Navigation {
+            snapshot,
+            kind: NavigationKind::References,
+        });
     }
 
     /// Start one background hover lookup from the supplied editor snapshot.
     pub(crate) fn request_hover(&mut self, snapshot: HoverRequestSnapshot) {
+        self.submit(LspRequest::Hover(snapshot));
+    }
+
+    /// Start one background signature-help lookup from the supplied editor snapshot.
+    pub(crate) fn request_signature_help(&mut self, snapshot: SignatureHelpRequestSnapshot) {
+        self.submit(LspRequest::SignatureHelp(snapshot));
+    }
+
+    /// Start one background completion lookup from the supplied editor snapshot.
+    pub(crate) fn request_completion(&mut self, snapshot: CompletionRequestSnapshot) {
+        self.submit(LspRequest::Completion(snapshot));
+    }
+
+    /// Start one background rename lookup from the supplied editor snapshot.
+    pub(crate) fn request_rename(&mut self, snapshot: RenameRequestSnapshot) {
+        self.submit(LspRequest::Rename(snapshot));
+    }
+
+    /// Start one background code-action lookup from the supplied editor snapshot.
+    pub(crate) fn request_code_actions(&mut self, snapshot: CodeActionRequestSnapshot) {
+        self.submit(LspRequest::CodeAction(snapshot));
+    }
+
+    /// Start one background document sync from the supplied editor snapshot.
+    pub(crate) fn request_document_sync(&mut self, snapshot: DocumentSyncSnapshot) {
+        self.submit(LspRequest::Sync(snapshot));
+    }
+
+    /// Start one background save-triggered sync and `didSave` notification.
+    pub(crate) fn request_document_save(&mut self, snapshot: DocumentSaveSnapshot) {
+        self.submit(LspRequest::Save(snapshot));
+    }
+
+    /// Run `request` on the sessions of its file, once their workspace is known.
+    ///
+    /// Every editor request goes through here, so none of them can wait for Cargo.
+    fn submit(&mut self, request: LspRequest) {
+        match self.route_sessions_for_path(request.file_path(), request.route()) {
+            Ok(Routing::Routed(sessions)) => self.run(request, Ok(sessions)),
+            Ok(Routing::Pending { manifest_path }) => self.defer(manifest_path, request),
+            Err(error) => self.run(request, Err(error)),
+        }
+    }
+
+    /// Hold `request` back until the workspace of `manifest_path` is resolved.
+    ///
+    /// Popups are dropped instead, because they would open for a cursor position
+    /// that can be minutes old by then.
+    fn defer(&mut self, manifest_path: PathBuf, request: LspRequest) {
+        match request {
+            LspRequest::Completion(snapshot) => {
+                self.pending_completion_requests += 1;
+                let _ = self.completion_sender.send(CompletionLookupResult {
+                    buffer_id: snapshot.buffer_id,
+                    document_version: snapshot.document_version,
+                    request: snapshot.request,
+                    popup_anchor_char_idx: snapshot.popup_anchor_char_idx,
+                    outcome: CompletionLookupOutcome::Dropped,
+                });
+            }
+            LspRequest::SignatureHelp(snapshot) => {
+                self.pending_signature_help_requests += 1;
+                let _ = self.signature_help_sender.send(SignatureHelpLookupResult {
+                    buffer_id: snapshot.buffer_id,
+                    lookup_token: snapshot.lookup_token,
+                    document_version: snapshot.document_version,
+                    missing_server_binary: false,
+                    outcome: SignatureHelpLookupOutcome::Dropped,
+                });
+            }
+            request @ (LspRequest::Navigation { .. }
+            | LspRequest::Hover(_)
+            | LspRequest::Rename(_)
+            | LspRequest::CodeAction(_)
+            | LspRequest::Sync(_)
+            | LspRequest::Save(_)) => self.deferred.park(manifest_path, request),
+        }
+    }
+
+    /// Run `request` on `sessions`, or report why there are none.
+    fn run(&mut self, request: LspRequest, sessions: Result<Vec<SessionKey>, WorkspaceError>) {
+        match request {
+            LspRequest::Navigation { snapshot, kind } => {
+                self.run_navigation(snapshot, kind, sessions)
+            }
+            LspRequest::Hover(snapshot) => self.run_hover(snapshot, sessions),
+            LspRequest::SignatureHelp(snapshot) => self.run_signature_help(snapshot, sessions),
+            LspRequest::Completion(snapshot) => self.run_completion(snapshot, sessions),
+            LspRequest::Rename(snapshot) => self.run_rename(snapshot, sessions),
+            LspRequest::CodeAction(snapshot) => self.run_code_actions(snapshot, sessions),
+            LspRequest::Sync(snapshot) => self.run_document_sync(snapshot, sessions),
+            LspRequest::Save(snapshot) => self.run_document_save(snapshot, sessions),
+        }
+    }
+
+    /// Run the requests whose workspace was resolved since the last poll.
+    fn poll_workspace_resolutions(&mut self) {
+        while let Some(FinishedResolution {
+            manifest_path,
+            result,
+        }) = self.resolver.poll()
+        {
+            for request in self.deferred.take(&manifest_path) {
+                match &result {
+                    Ok(()) => self.submit(request),
+                    // Submitting again would only start the same resolution over.
+                    Err(error) => self.run(request, Err(error.clone())),
+                }
+            }
+        }
+    }
+
+    /// Look up hover text on `sessions`, or report why there are none.
+    fn run_hover(
+        &mut self,
+        snapshot: HoverRequestSnapshot,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_hover_requests += 1;
         let sender = self.hover_sender.clone();
-        let sessions = match self.route_sessions_for_path(&snapshot.file_path, LspRouteKind::Hover)
-        {
+        let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
                 let _ = sender.send(HoverLookupResult {
@@ -674,24 +819,27 @@ impl LspManager {
         });
     }
 
-    /// Start one background signature-help lookup from the supplied editor snapshot.
-    pub(crate) fn request_signature_help(&mut self, snapshot: SignatureHelpRequestSnapshot) {
+    /// Look up signature help on `sessions`, or report why there are none.
+    fn run_signature_help(
+        &mut self,
+        snapshot: SignatureHelpRequestSnapshot,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_signature_help_requests += 1;
         let sender = self.signature_help_sender.clone();
-        let sessions =
-            match self.route_sessions_for_path(&snapshot.file_path, LspRouteKind::SignatureHelp) {
-                Ok(sessions) => sessions,
-                Err(error) => {
-                    let _ = sender.send(SignatureHelpLookupResult {
-                        buffer_id: snapshot.buffer_id,
-                        lookup_token: snapshot.lookup_token,
-                        document_version: snapshot.document_version,
-                        missing_server_binary: false,
-                        outcome: workspace_error_signature_help_outcome(&error),
-                    });
-                    return;
-                }
-            };
+        let sessions = match sessions {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                let _ = sender.send(SignatureHelpLookupResult {
+                    buffer_id: snapshot.buffer_id,
+                    lookup_token: snapshot.lookup_token,
+                    document_version: snapshot.document_version,
+                    missing_server_binary: false,
+                    outcome: workspace_error_signature_help_outcome(&error),
+                });
+                return;
+            }
+        };
         self.spawn_session_worker(&sessions, move |clients| {
             let request = SignatureHelpLookupRequest {
                 document: DocumentSyncRequest {
@@ -741,8 +889,12 @@ impl LspManager {
         });
     }
 
-    /// Start one background completion lookup from the supplied editor snapshot.
-    pub(crate) fn request_completion(&mut self, snapshot: CompletionRequestSnapshot) {
+    /// Look up completions on `sessions`, or report why there are none.
+    fn run_completion(
+        &mut self,
+        snapshot: CompletionRequestSnapshot,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_completion_requests += 1;
         let sender = self.completion_sender.clone();
         let CompletionRequestSnapshot {
@@ -758,7 +910,7 @@ impl LspManager {
             popup_anchor_char_idx,
             trigger_text,
         } = snapshot;
-        let sessions = match self.route_sessions_for_path(&file_path, LspRouteKind::Completion) {
+        let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
                 let _ = sender.send(CompletionLookupResult {
@@ -815,12 +967,15 @@ impl LspManager {
         });
     }
 
-    /// Start one background rename lookup from the supplied editor snapshot.
-    pub(crate) fn request_rename(&mut self, snapshot: RenameRequestSnapshot) {
+    /// Look up one rename on `sessions`, or report why there are none.
+    fn run_rename(
+        &mut self,
+        snapshot: RenameRequestSnapshot,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_rename_requests += 1;
         let sender = self.rename_sender.clone();
-        let sessions = match self.route_sessions_for_path(&snapshot.file_path, LspRouteKind::Rename)
-        {
+        let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
                 let _ = sender.send(RenameLookupResult {
@@ -874,23 +1029,26 @@ impl LspManager {
         });
     }
 
-    /// Start one background code-action lookup from the supplied editor snapshot.
-    pub(crate) fn request_code_actions(&mut self, snapshot: CodeActionRequestSnapshot) {
+    /// Look up code actions on `sessions`, or report why there are none.
+    fn run_code_actions(
+        &mut self,
+        snapshot: CodeActionRequestSnapshot,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_code_action_requests += 1;
         let sender = self.code_action_sender.clone();
-        let sessions =
-            match self.route_sessions_for_path(&snapshot.file_path, LspRouteKind::CodeAction) {
-                Ok(sessions) => sessions,
-                Err(error) => {
-                    let _ = sender.send(CodeActionLookupResult {
-                        buffer_id: snapshot.buffer_id,
-                        lookup_token: snapshot.lookup_token,
-                        document_version: snapshot.document_version,
-                        outcome: workspace_error_code_action_outcome(&error),
-                    });
-                    return;
-                }
-            };
+        let sessions = match sessions {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                let _ = sender.send(CodeActionLookupResult {
+                    buffer_id: snapshot.buffer_id,
+                    lookup_token: snapshot.lookup_token,
+                    document_version: snapshot.document_version,
+                    outcome: workspace_error_code_action_outcome(&error),
+                });
+                return;
+            }
+        };
         self.spawn_session_worker(&sessions, move |clients| {
             let request = CodeActionLookupRequest {
                 document: DocumentSyncRequest {
@@ -929,24 +1087,28 @@ impl LspManager {
         });
     }
 
-    /// Start one background navigation lookup from the supplied editor snapshot.
-    fn request_navigation(&mut self, snapshot: NavigationRequestSnapshot, kind: NavigationKind) {
+    /// Look up navigation targets on `sessions`, or report why there are none.
+    fn run_navigation(
+        &mut self,
+        snapshot: NavigationRequestSnapshot,
+        kind: NavigationKind,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_navigation_requests += 1;
         let sender = self.navigation_sender.clone();
-        let sessions =
-            match self.route_sessions_for_path(&snapshot.file_path, LspRouteKind::Navigation) {
-                Ok(sessions) => sessions,
-                Err(error) => {
-                    let _ = sender.send(NavigationLookupResult {
-                        kind,
-                        buffer_id: snapshot.buffer_id,
-                        lookup_token: snapshot.lookup_token,
-                        document_version: snapshot.document_version,
-                        outcome: workspace_error_outcome(&error),
-                    });
-                    return;
-                }
-            };
+        let sessions = match sessions {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                let _ = sender.send(NavigationLookupResult {
+                    kind,
+                    buffer_id: snapshot.buffer_id,
+                    lookup_token: snapshot.lookup_token,
+                    document_version: snapshot.document_version,
+                    outcome: workspace_error_outcome(&error),
+                });
+                return;
+            }
+        };
         self.spawn_session_worker(&sessions, move |clients| {
             let request = NavigationLookupRequest {
                 document: DocumentSyncRequest {
@@ -995,11 +1157,15 @@ impl LspManager {
         });
     }
 
-    /// Start one background document sync from the supplied editor snapshot.
-    pub(crate) fn request_document_sync(&mut self, snapshot: DocumentSyncSnapshot) {
+    /// Sync one document to `sessions`, or report why there are none.
+    fn run_document_sync(
+        &mut self,
+        snapshot: DocumentSyncSnapshot,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_sync_requests += 1;
         let sender = self.sync_sender.clone();
-        let sessions = match self.route_sessions_for_path(&snapshot.file_path, LspRouteKind::Sync) {
+        let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(
                 WorkspaceError::UnsupportedFileType(_) | WorkspaceError::UnsupportedProject { .. },
@@ -1046,8 +1212,12 @@ impl LspManager {
         });
     }
 
-    /// Start one background save-triggered sync and `didSave` notification.
-    pub(crate) fn request_document_save(&mut self, snapshot: DocumentSaveSnapshot) {
+    /// Sync one saved document to `sessions` and send `didSave`, or report why there are none.
+    fn run_document_save(
+        &mut self,
+        snapshot: DocumentSaveSnapshot,
+        sessions: Result<Vec<SessionKey>, WorkspaceError>,
+    ) {
         self.pending_sync_requests += 1;
         let sender = self.sync_sender.clone();
         // Reuse the old session only when it already exists so save-as can close
@@ -1057,7 +1227,7 @@ impl LspManager {
             .as_ref()
             .map(|path| self.existing_sessions_for_path(path))
             .unwrap_or_default();
-        let sessions = match self.route_sessions_for_path(&snapshot.file_path, LspRouteKind::Sync) {
+        let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(
                 WorkspaceError::UnsupportedFileType(_) | WorkspaceError::UnsupportedProject { .. },
@@ -1132,6 +1302,7 @@ impl LspManager {
     /// Drain any completed background lookups and apply them to `editor`.
     pub(crate) fn poll(&mut self, editor: &mut crate::editor_state::EditorState) {
         let mut saw_progress_event = false;
+        self.poll_workspace_resolutions();
         self.poll_session_events();
         loop {
             match self.navigation_receiver.try_recv() {
@@ -1237,6 +1408,9 @@ impl LspManager {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+        let waiting_changed = self
+            .progress_tracker
+            .set_waiting_servers(self.resolver.waiting_servers(Instant::now()));
         loop {
             match self.progress_receiver.try_recv() {
                 Ok(event) => {
@@ -1247,7 +1421,7 @@ impl LspManager {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
-        if !saw_progress_event && self.progress_tracker.has_visible_lines() {
+        if !saw_progress_event && (waiting_changed || self.progress_tracker.has_visible_lines()) {
             // Quiet polls keep the overlay moving forward even without fresh
             // events, which lets the spinner animate and stale lines expire.
             editor.set_lsp_progress_lines(self.progress_tracker.poll_visible_lines());
@@ -1263,6 +1437,7 @@ impl LspManager {
             || self.pending_code_action_requests > 0
             || self.pending_completion_requests > 0
             || self.pending_sync_requests > 0
+            || self.resolver.is_busy()
             || self.progress_tracker.has_visible_lines()
     }
 
@@ -1276,7 +1451,7 @@ impl LspManager {
         &mut self,
         file_path: &Path,
         route: LspRouteKind,
-    ) -> Result<Vec<SessionKey>, WorkspaceError> {
+    ) -> Result<Routing, WorkspaceError> {
         let language = language_for_path(file_path)
             .ok_or_else(|| WorkspaceError::UnsupportedFileType(file_path.to_path_buf()))?;
         let servers = route_servers(language, route);
@@ -1290,8 +1465,14 @@ impl LspManager {
         let mut resolved = Vec::new();
         let mut fatal_error = None;
         for server in servers {
-            match self.session_for_server_path(file_path, server) {
-                Ok(session) => resolved.push(session),
+            match self.resolver.resolve(file_path, server) {
+                Ok(WorkspaceLookup::Ready(workspace)) => {
+                    resolved.push(self.session_for_workspace(workspace, server));
+                }
+                // The request is routed again as a whole once Cargo has answered.
+                Ok(WorkspaceLookup::Pending { manifest_path }) => {
+                    return Ok(Routing::Pending { manifest_path });
+                }
                 Err(WorkspaceError::UnsupportedProject { .. }) => {}
                 Err(error) => {
                     fatal_error = Some(error);
@@ -1300,7 +1481,7 @@ impl LspManager {
             }
         }
         if !resolved.is_empty() {
-            return Ok(resolved);
+            return Ok(Routing::Routed(resolved));
         }
         if let Some(error) = fatal_error {
             return Err(error);
@@ -1311,13 +1492,12 @@ impl LspManager {
         ))
     }
 
-    /// Resolve or create the reusable session for one file path and server.
-    fn session_for_server_path(
+    /// Return the reusable session for one workspace and server, creating it when needed.
+    fn session_for_workspace(
         &mut self,
-        file_path: &Path,
+        workspace: ProjectWorkspace,
         server: &'static LspServerDescriptor,
-    ) -> Result<SessionKey, WorkspaceError> {
-        let workspace = detect_workspace_for_server(file_path, server)?;
+    ) -> SessionKey {
         let key = SessionKey {
             root_path: workspace.root_path.clone(),
             server_id: server.id,
@@ -1345,7 +1525,7 @@ impl LspManager {
             );
             self.sessions.insert(key.clone(), session);
         }
-        Ok(key)
+        key
     }
 
     /// Run `work` on a worker thread that may wait on the sessions behind `keys`.
@@ -1380,7 +1560,7 @@ impl LspManager {
         route_servers(language, LspRouteKind::Sync)
             .into_iter()
             .filter_map(|server| {
-                let workspace = detect_workspace_for_server(file_path, server).ok()?;
+                let workspace = self.resolver.resolved(file_path, server)?;
                 let key = SessionKey {
                     root_path: workspace.root_path,
                     server_id: server.id,
@@ -1777,6 +1957,7 @@ mod tests {
     use crate::completion::{
         CompletionRequest, CompletionRequestContext, CompletionRequestIdentity,
     };
+    use crate::lsp::project::resolver::ScriptedCargo;
     use crate::lsp::server::{RUFF, RUST_ANALYZER, TY};
     use std::fs;
     use std::path::Path;
@@ -1842,24 +2023,193 @@ mod tests {
         );
     }
 
+    /// Return the session that serves `file_path`, waiting for Cargo when it is needed.
+    fn session_for_path(
+        manager: &mut LspManager,
+        file_path: &Path,
+        server: &'static LspServerDescriptor,
+    ) -> SessionKey {
+        let workspace = manager
+            .resolver
+            .wait_for_workspace(file_path, server)
+            .expect("the file should belong to a workspace");
+        manager.session_for_workspace(workspace, server)
+    }
+
+    /// Cargo project whose workspace stays unresolved until the test answers for Cargo.
+    struct UnresolvedProject {
+        tree: TempTree,
+        file_path: PathBuf,
+        manifest_path: PathBuf,
+    }
+
+    impl UnresolvedProject {
+        /// Create the project together with a manager that waits for the returned script.
+        fn new() -> (Self, LspManager, ScriptedCargo) {
+            let tree = TempTree::new().expect("temp tree");
+            tree.write_file("Cargo.toml", "[package]\nname = \"unresolved\"\n")
+                .expect("write manifest");
+            tree.write_file("src/main.rs", "fn main() {}\n")
+                .expect("write source");
+            let root = tree.path().canonicalize().expect("canonical root");
+            let project = Self {
+                file_path: root.join("src/main.rs"),
+                manifest_path: root.join("Cargo.toml"),
+                tree,
+            };
+            let (resolver, cargo) = ScriptedCargo::new();
+            let mut manager = LspManager::new();
+            manager.resolver = resolver;
+            (project, manager, cargo)
+        }
+
+        /// Build one sync whose first line names `document_version`.
+        fn sync(&self, document_version: i32) -> DocumentSyncSnapshot {
+            DocumentSyncSnapshot {
+                buffer_id: 1,
+                document_version,
+                file_path: self.file_path.clone(),
+                text: Rope::from_str(&format!("// version {document_version}\nfn main() {{}}\n")),
+                changes: Vec::new(),
+            }
+        }
+
+        /// Build one lookup at the start of the file.
+        fn lookup(&self, lookup_token: u64) -> LookupRequestSnapshot {
+            LookupRequestSnapshot {
+                buffer_id: 1,
+                lookup_token,
+                document_version: 1,
+                file_path: self.file_path.clone(),
+                text: Rope::from_str("fn main() {}\n"),
+                force_full_sync: false,
+                changes: Vec::new(),
+                line: 0,
+                character: 0,
+            }
+        }
+    }
+
+    /// Syncs made while Cargo runs must reach the server afterwards, as the newest text only.
+    #[test]
+    fn test_only_the_newest_deferred_sync_runs_once_the_workspace_is_resolved() {
+        let lock = lock_process_environment();
+        let (project, mut manager, cargo) = UnresolvedProject::new();
+        let mut editor = crate::editor_state::EditorState::new(24);
+        let log_path = project.tree.path().join("documents.log");
+        crate::lsp::test_servers::write_fake_rust_analyzer(
+            &project.tree,
+            &crate::lsp::test_servers::FakeRustAnalyzerConfig::document_syncs(&log_path, &["."]),
+        );
+        let _path_guard = EnvVarGuard::prepend_to_path(&lock, project.tree.path());
+
+        manager.request_document_sync(project.sync(1));
+        manager.request_document_sync(project.sync(2));
+        manager.poll(&mut editor);
+        assert!(manager.sessions.is_empty());
+        assert!(manager.has_pending_work());
+
+        cargo.succeed(&project.manifest_path);
+        manager.poll(&mut editor);
+
+        let _ = wait_for_log_entry(&log_path, "// version 2", Instant::now());
+        let log = fs::read_to_string(&log_path).expect("read document log");
+        assert!(
+            !log.contains("// version 1"),
+            "outdated text was sent: {log}"
+        );
+    }
+
+    /// A popup requested while Cargo runs must be dropped at once and never replayed.
+    #[test]
+    fn test_popup_requests_are_dropped_while_the_workspace_is_unresolved() {
+        let (project, mut manager, cargo) = UnresolvedProject::new();
+
+        manager.request_completion(slow_completion_snapshot(&project.file_path, 1));
+        manager.request_signature_help(SignatureHelpRequestSnapshot {
+            buffer_id: 1,
+            lookup_token: 3,
+            document_version: 1,
+            file_path: project.file_path.clone(),
+            text: Rope::from_str("fn main() {}\n"),
+            force_full_sync: false,
+            changes: Vec::new(),
+            line: 0,
+            character: 0,
+            anchor_char_idx: 0,
+            trigger_text: None,
+            is_retrigger: false,
+        });
+
+        let completion = manager
+            .completion_receiver
+            .try_recv()
+            .expect("completion result");
+        assert_eq!(completion.outcome, CompletionLookupOutcome::Dropped);
+        let signature_help = manager
+            .signature_help_receiver
+            .try_recv()
+            .expect("signature-help result");
+        assert_eq!(signature_help.outcome, SignatureHelpLookupOutcome::Dropped);
+
+        cargo.succeed(&project.manifest_path);
+        manager.poll_workspace_resolutions();
+        assert!(manager.sessions.is_empty(), "a dropped request was run");
+    }
+
+    /// A failed resolution must fail every request that waited for it.
+    ///
+    /// Resolving again on their behalf would repeat a permanent failure forever.
+    #[test]
+    fn test_a_failed_resolution_fails_every_deferred_request() {
+        let (project, mut manager, cargo) = UnresolvedProject::new();
+
+        manager.request_document_sync(project.sync(1));
+        manager.request_hover(project.lookup(4));
+        manager.request_definition(project.lookup(5));
+        assert_eq!(
+            cargo.requested_manifests(),
+            [project.manifest_path.as_path()]
+        );
+        cargo.fail(&project.manifest_path, "invalid manifest");
+        manager.poll_workspace_resolutions();
+
+        assert_eq!(
+            manager.sync_receiver.try_recv(),
+            Ok(DocumentSyncOutcome::Failed {
+                buffer_id: 1,
+                document_version: 1,
+            })
+        );
+        let hover = manager.hover_receiver.try_recv().expect("hover result");
+        assert_eq!(hover.lookup_token, 4);
+        assert!(matches!(&hover.outcome, HoverLookupOutcome::Error(message)
+                if message.contains("invalid manifest")));
+        let definition = manager
+            .navigation_receiver
+            .try_recv()
+            .expect("definition result");
+        assert_eq!(definition.lookup_token, 5);
+        assert!(matches!(
+            definition.outcome,
+            NavigationLookupOutcome::Error(_)
+        ));
+        assert!(cargo.requested_manifests().is_empty());
+        assert!(!manager.resolver.is_busy());
+    }
+
     /// Verify session reuse stays scoped to one workspace root.
     #[test]
-    fn test_session_for_server_path_reuses_one_session_per_workspace() {
+    fn test_session_for_workspace_reuses_one_session_per_workspace() {
         let mut manager = LspManager::new();
         let workspace_one_main = fixture_path("tests/fixtures/lsp/workspace_one/src/main.rs");
         let workspace_one_lib = fixture_path("tests/fixtures/lsp/workspace_one/src/lib.rs");
         let workspace_two_main = fixture_path("tests/fixtures/lsp/workspace_two/src/main.rs");
 
         // Opening two files from the same workspace should reuse the exact same session.
-        let first = manager
-            .session_for_server_path(&workspace_one_main, &RUST_ANALYZER)
-            .expect("create first workspace session");
-        let second = manager
-            .session_for_server_path(&workspace_one_lib, &RUST_ANALYZER)
-            .expect("reuse first workspace session");
-        let third = manager
-            .session_for_server_path(&workspace_two_main, &RUST_ANALYZER)
-            .expect("create second workspace session");
+        let first = session_for_path(&mut manager, &workspace_one_main, &RUST_ANALYZER);
+        let second = session_for_path(&mut manager, &workspace_one_lib, &RUST_ANALYZER);
+        let third = session_for_path(&mut manager, &workspace_two_main, &RUST_ANALYZER);
 
         assert_eq!(first, second);
         assert_ne!(first, third);
@@ -1877,12 +2227,8 @@ mod tests {
             .expect("write python source");
         let path = tree.path().join("pkg/main.py");
 
-        let ty_session = manager
-            .session_for_server_path(&path, &TY)
-            .expect("create ty session");
-        let ruff_session = manager
-            .session_for_server_path(&path, &RUFF)
-            .expect("create ruff session");
+        let ty_session = session_for_path(&mut manager, &path, &TY);
+        let ruff_session = session_for_path(&mut manager, &path, &RUFF);
 
         assert_eq!(manager.sessions.len(), 2);
         assert_ne!(ty_session.server_id, ruff_session.server_id);
@@ -2052,6 +2398,9 @@ mod tests {
         let mut manager = LspManager::new();
         let mut editor = crate::editor_state::EditorState::new(24);
 
+        // Completions are dropped for as long as the workspace is unresolved.
+        let _ = session_for_path(&mut manager, &file_path, &RUST_ANALYZER);
+
         let started = Instant::now();
         manager.request_completion(slow_completion_snapshot(&file_path, 1));
         let _ = wait_for_log_entry(&log_path, "completion-start", started);
@@ -2109,6 +2458,8 @@ mod tests {
             .expect("write main.rs");
         let file_path = tree.path().join("src/main.rs");
         let mut manager = LspManager::new();
+        // Completions are dropped for as long as the workspace is unresolved.
+        let _ = session_for_path(&mut manager, &file_path, &RUST_ANALYZER);
         let startup_begin = Instant::now();
 
         manager.request_document_sync(DocumentSyncSnapshot {

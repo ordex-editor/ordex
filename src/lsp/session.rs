@@ -2,6 +2,7 @@
 
 use super::configuration::LspConfigurationStore;
 use super::diagnostics::{LspDiagnostic, LspFileDiagnostics};
+use super::process_group::ProcessGroup;
 use super::progress::LspProgressEvent;
 use super::project::ProjectWorkspace;
 use super::protocol::{
@@ -24,7 +25,6 @@ use super::protocol::{
     shutdown_request, signature_help_request, write_message,
 };
 use super::server::{LspServerDescriptor, LspServerId};
-use super::server_process::ServerProcess;
 use super::watched_files::{LspFileChangeKind, LspFileSystemWatcher};
 use ropey::Rope;
 use std::borrow::Cow;
@@ -1086,7 +1086,7 @@ struct Transport {
     /// Number that tags this transport's messages apart from older transports'.
     generation: u64,
     /// Running language-server process.
-    process: ServerProcess,
+    process: ProcessGroup,
     /// Payload channel to the writer thread.
     outbound: OutboundChannel,
 }
@@ -2586,7 +2586,7 @@ impl SessionDriver {
             .server
             .command_args(&self.workspace_root)
             .map_err(|error| SessionError::Spawn(SessionSpawnError::new(self.server, error)))?;
-        let mut process = ServerProcess::spawn(
+        let mut process = ProcessGroup::spawn(
             Command::new(self.server.command_program())
                 .args(&command_args)
                 .current_dir(&self.workspace_root)
