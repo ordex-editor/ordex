@@ -46,6 +46,7 @@ mod toml_like_parser;
 mod tui;
 mod unsafe_const_str;
 mod unsafe_io;
+mod unsafe_process;
 mod viewport;
 mod visible_whitespace;
 

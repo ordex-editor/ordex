@@ -24,6 +24,7 @@ use super::protocol::{
     shutdown_request, signature_help_request, write_message,
 };
 use super::server::{LspServerDescriptor, LspServerId};
+use super::server_process::ServerProcess;
 use super::watched_files::{LspFileChangeKind, LspFileSystemWatcher};
 use ropey::Rope;
 use std::borrow::Cow;
@@ -32,7 +33,7 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread;
@@ -1077,20 +1078,10 @@ enum Lifecycle {
     Failed,
 }
 
-/// Server process that is killed if its owner is dropped without stopping it.
+/// One running server process with the channel that feeds its stdin.
 ///
-/// That only happens when the driver panics; a server must not outlive it.
-struct ServerProcess(Child);
-
-impl Drop for ServerProcess {
-    /// Kill and reap the process, which is a no-op once it was stopped.
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// One running server process with the threads that carry its traffic.
+/// The reader and writer threads are detached, because a process that left the
+/// server's group can hold the pipes open and block them for as long as it runs.
 struct Transport {
     /// Number that tags this transport's messages apart from older transports'.
     generation: u64,
@@ -1098,43 +1089,21 @@ struct Transport {
     process: ServerProcess,
     /// Payload channel to the writer thread.
     outbound: OutboundChannel,
-    /// Reader thread that owns the child's stdout.
-    reader_thread: JoinHandle<()>,
-    /// Writer thread that owns the child's stdin.
-    writer_thread: JoinHandle<()>,
 }
 
 impl Transport {
-    /// Stop the child process and both transport threads.
+    /// Stop the server and every process in its group.
     ///
-    /// `grace` is how long the child may exit on its own before it is killed. The
-    /// child goes first either way: closing its end of the pipes is what releases
-    /// a writer thread parked on a full stdin buffer, so joining before that could
-    /// wait for exactly the server that already stopped responding.
+    /// `grace` is how long the server may exit on its own before it is killed.
     fn stop(self, grace: Duration) {
         let Self {
-            mut process,
-            outbound,
-            reader_thread,
-            writer_thread,
-            ..
+            process, outbound, ..
         } = self;
         {
             // Closing the payload channel ends the writer once its current write returns.
             let _closed = outbound;
         }
-        if !wait_for_graceful_shutdown(&mut process.0, grace) {
-            let _ = process.0.kill();
-            let _ = process.0.wait();
-        }
-        for thread_handle in [reader_thread, writer_thread] {
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "this runs on the driver thread, never the editor thread, and the child \
-                          was reaped above, so both transport threads hit end of stream and end"
-            )]
-            let _ = thread_handle.join();
-        }
+        process.stop(grace);
     }
 }
 
@@ -1159,7 +1128,7 @@ struct SessionDriver {
     next_request_id: u64,
     /// Where the server process is in its life.
     lifecycle: Lifecycle,
-    /// Running server process and its threads, while one is starting or running.
+    /// Running server process and its payload channel, while one is starting or running.
     transport: Option<Transport>,
     /// Generation the next transport receives.
     next_generation: u64,
@@ -2617,17 +2586,17 @@ impl SessionDriver {
             .server
             .command_args(&self.workspace_root)
             .map_err(|error| SessionError::Spawn(SessionSpawnError::new(self.server, error)))?;
-        let child = Command::new(self.server.command_program())
-            .args(&command_args)
-            .current_dir(&self.workspace_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| SessionError::Spawn(SessionSpawnError::new(self.server, error)))?;
-        let mut process = ServerProcess(child);
-        let stdin = process.0.stdin.take().ok_or(SessionError::MissingStdin)?;
-        let stdout = process.0.stdout.take().ok_or(SessionError::MissingStdout)?;
+        let mut process = ServerProcess::spawn(
+            Command::new(self.server.command_program())
+                .args(&command_args)
+                .current_dir(&self.workspace_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .map_err(|error| SessionError::Spawn(SessionSpawnError::new(self.server, error)))?;
+        let stdin = process.take_stdin().ok_or(SessionError::MissingStdin)?;
+        let stdout = process.take_stdout().ok_or(SessionError::MissingStdout)?;
         let generation = self.next_generation;
         self.next_generation += 1;
         let (writer, payloads) = mpsc::channel();
@@ -2641,9 +2610,9 @@ impl SessionDriver {
             generation,
             process,
             outbound: OutboundChannel::new(writer),
-            reader_thread: spawn_reader_thread(stdout, threads.clone()),
-            writer_thread: spawn_writer_thread(stdin, payloads, threads),
         });
+        spawn_reader_thread(stdout, threads.clone());
+        spawn_writer_thread(stdin, payloads, threads);
         // A new child knows nothing about the documents and capabilities the
         // session recorded for the one it replaces.
         self.state.reset();
@@ -3065,7 +3034,7 @@ impl SessionDriver {
         }
     }
 
-    /// Stop the child process and both transport threads, failing every waiter.
+    /// Stop the server and every process in its group, failing every waiter.
     fn stop_transport(&mut self, grace: Duration, failure: &str) {
         if let Some(transport) = self.transport.take() {
             transport.stop(grace);
@@ -3152,7 +3121,7 @@ impl TransportThreadContext {
 }
 
 /// Start the reader thread that decodes server output into the driver's mailbox.
-fn spawn_reader_thread(stdout: ChildStdout, context: TransportThreadContext) -> JoinHandle<()> {
+fn spawn_reader_thread(stdout: ChildStdout, context: TransportThreadContext) {
     thread::spawn(move || {
         let mut stdout = BufReader::new(stdout);
         loop {
@@ -3177,7 +3146,7 @@ fn spawn_reader_thread(stdout: ChildStdout, context: TransportThreadContext) -> 
                 }
             }
         }
-    })
+    });
 }
 
 /// Start the writer thread that hands framed payloads to the server's stdin.
@@ -3188,7 +3157,7 @@ fn spawn_writer_thread(
     mut stdin: ChildStdin,
     payloads: Receiver<Vec<u8>>,
     context: TransportThreadContext,
-) -> JoinHandle<()> {
+) {
     thread::spawn(move || {
         loop {
             #[allow(
@@ -3213,22 +3182,7 @@ fn spawn_writer_thread(
                 length: framed.len(),
             });
         }
-    })
-}
-
-/// Wait briefly for a clean child-process exit after sending shutdown notifications.
-///
-/// Returns `true` when the child exited on its own within the grace period, and
-/// `false` when the caller should escalate to a forced kill.
-fn wait_for_graceful_shutdown(child: &mut Child, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if child.try_wait().ok().flatten().is_some() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    child.try_wait().ok().flatten().is_some()
+    });
 }
 
 /// Append one opt-in LSP trace line when `ORDEX_LSP_TRACE` names a writable file.
