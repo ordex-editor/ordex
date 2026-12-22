@@ -3018,6 +3018,10 @@ impl SessionDriver {
         let deadline = Instant::now() + window;
         while self.transport.is_some() && !finished(self) {
             let remaining = deadline.saturating_duration_since(Instant::now());
+            // `recv_timeout` returns a queued message even when no time remains.
+            if remaining.is_zero() {
+                return;
+            }
             let message = match mailbox.recv_timeout(remaining) {
                 Ok(message) => message,
                 Err(_) => return,
