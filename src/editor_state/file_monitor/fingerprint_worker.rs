@@ -289,7 +289,8 @@ fn spawn_worker_channels() -> (Sender<FingerprintRequest>, Receiver<FingerprintR
 /// Run the background worker loop until the request channel closes.
 #[allow(
     clippy::disallowed_methods,
-    reason = "this worker thread exists to idle here; the closed channel ends the loop"
+    reason = "the fingerprint worker runs on its own thread, never the editor thread, and has \
+              nothing to do until a request arrives; the editor ends it by dropping the sender"
 )]
 fn run_fingerprint_worker(
     request_receiver: Receiver<FingerprintRequest>,

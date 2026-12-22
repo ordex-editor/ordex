@@ -22,8 +22,9 @@ disallowed-methods = [
 # Shared mutable state behind locks.
 #
 # A lock makes correctness depend on rules that only review enforces: which
-# order to take locks in, and never blocking while holding one. State that
-# several threads need belongs to one owner thread that the others message.
+# order to take locks in, and never blocking while holding one. When several
+# threads need the same state, one thread should own it, and the other threads
+# should send that owner messages instead of locking the state themselves.
 # Each remaining lock opts in at its site, stating why it is safe there.
 disallowed-types = [
     { path = "std::sync::Mutex", reason = "give the state one owner thread and send it messages instead" },

@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[allow(
     clippy::disallowed_types,
-    reason = "the search child slot is a leaf lock held only to store or take the child"
+    reason = "the editor thread and the search worker share the child slot, and each holds its \
+              lock only to store or take the child, never while waiting or taking another lock"
 )]
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -123,9 +124,13 @@ enum SearchBackend {
 }
 
 /// Shared handle to the currently active search child process, if any.
+///
+/// The search worker stores the child here so that the editor thread can kill it when the
+/// user cancels the search.
 #[allow(
     clippy::disallowed_types,
-    reason = "a leaf lock held only to store or take the child, never across a wait"
+    reason = "the editor thread and the search worker share the child slot, and each holds its \
+              lock only to store or take the child, never while waiting or taking another lock"
 )]
 type SearchProcess = Arc<Mutex<Option<std::process::Child>>>;
 
@@ -392,7 +397,8 @@ impl SearchPickerSearch {
         let worker_cancel = Arc::clone(&cancel);
         #[allow(
             clippy::disallowed_types,
-            reason = "the search child slot is a leaf lock held only to store or take the child"
+            reason = "creates the child slot the editor thread and the search worker share; each \
+                      holds its lock only to store or take the child"
         )]
         let process = Arc::new(Mutex::new(None));
         let worker_process = Arc::clone(&process);
@@ -1043,7 +1049,7 @@ mod tests {
     #[test]
     #[allow(
         clippy::disallowed_types,
-        reason = "builds an empty search child slot, the picker's leaf lock"
+        reason = "builds an empty child slot for a picker under test, which no worker shares"
     )]
     /// Active searches should defer query rescoring so typed filter text stays responsive.
     fn test_search_picker_sync_query_defers_while_search_active() {
@@ -1136,7 +1142,7 @@ mod tests {
     #[test]
     #[allow(
         clippy::disallowed_types,
-        reason = "builds an empty search child slot, the picker's leaf lock"
+        reason = "builds an empty child slot for a picker under test, which no worker shares"
     )]
     /// Polling should yield after bounded queued work so input stays responsive.
     fn test_search_picker_poll_yields_with_pending_batches() {
@@ -1209,7 +1215,7 @@ mod tests {
     #[test]
     #[allow(
         clippy::disallowed_types,
-        reason = "builds an empty search child slot, the picker's leaf lock"
+        reason = "builds an empty child slot for a picker under test, which no worker shares"
     )]
     /// Active search work should keep the spinner while reporting filtered and total rows.
     fn test_search_picker_query_suffix_shows_spinner_and_counts_while_searching() {

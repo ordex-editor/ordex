@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[allow(
     clippy::disallowed_types,
-    reason = "the workspace cache is a leaf lock, released before Cargo is queried"
+    reason = "only the editor thread uses the workspace cache, and each use is one lookup or \
+              insert, released before Cargo runs"
 )]
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -27,8 +28,8 @@ struct RememberedWorkspace {
 /// request it precedes.
 #[allow(
     clippy::disallowed_types,
-    reason = "a process-wide cache with no owner thread; each use is a leaf lookup or insert, \
-              released before Cargo is queried"
+    reason = "a static needs a Sync type although only the editor thread uses this cache; each \
+              use is one lookup or insert, released before Cargo runs"
 )]
 fn remembered_workspaces() -> &'static Mutex<HashMap<PathBuf, RememberedWorkspace>> {
     static WORKSPACES: OnceLock<Mutex<HashMap<PathBuf, RememberedWorkspace>>> = OnceLock::new();
@@ -127,7 +128,8 @@ fn resolve_cargo_workspace(
 /// does not return promptly stops the editor until it does.
 #[allow(
     clippy::disallowed_methods,
-    reason = "known unbounded wait on the editor thread, tracked as its own change"
+    reason = "a known gap: this waits for Cargo on the editor thread with no time limit, until \
+              workspace detection moves to a worker thread"
 )]
 fn query_cargo_workspace(
     root_dir: &Path,

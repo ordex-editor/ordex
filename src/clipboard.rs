@@ -324,7 +324,8 @@ impl ClipboardBackend {
     /// exits stops the editor until it does.
     #[allow(
         clippy::disallowed_methods,
-        reason = "known unbounded wait on the editor thread, tracked as its own change"
+        reason = "a known gap: clipboard reads wait for the helper on the editor thread with no \
+                  time limit, until they move to a worker thread"
     )]
     fn run_command(
         self,

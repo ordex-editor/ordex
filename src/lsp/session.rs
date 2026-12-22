@@ -1128,7 +1128,8 @@ impl Transport {
         for thread_handle in [reader_thread, writer_thread] {
             #[allow(
                 clippy::disallowed_methods,
-                reason = "the child is already reaped above, so both threads are at end of pipe"
+                reason = "this runs on the driver thread, never the editor thread, and the child \
+                          was reaped above, so both transport threads hit end of stream and end"
             )]
             let _ = thread_handle.join();
         }
@@ -1334,7 +1335,8 @@ impl Drop for SessionHandle {
         if let Some(driver_thread) = self.driver_thread.take() {
             #[allow(
                 clippy::disallowed_methods,
-                reason = "the driver was told to shut down, and every step of that is bounded"
+                reason = "the editor thread waits here only when a session is dropped, and the \
+                          driver's shutdown gives the server at most about 1.2 s before killing it"
             )]
             let _ = driver_thread.join();
         }
@@ -1411,7 +1413,8 @@ impl SessionClient {
             None => {
                 #[allow(
                     clippy::disallowed_methods,
-                    reason = "a worker's reply wait; the driver answers every command or drops its reply"
+                    reason = "a SessionClient only runs on a worker thread, never the editor \
+                              thread, and the driver answers every command or drops its reply"
                 )]
                 let received = answer.recv();
                 received.map(Some).map_err(|_| transport_closed_error())
@@ -2137,7 +2140,8 @@ impl SessionDriver {
         loop {
             #[allow(
                 clippy::disallowed_methods,
-                reason = "the driver's idle wait; every other thread only sends to it"
+                reason = "the driver runs on its own thread, never the editor thread, and has \
+                          nothing to do until a message arrives; dropping every sender ends it"
             )]
             let message = match mailbox.recv() {
                 Ok(message) => message,
@@ -3183,7 +3187,9 @@ fn spawn_writer_thread(
         loop {
             #[allow(
                 clippy::disallowed_methods,
-                reason = "the writer's idle wait; it ends when the driver closes the payload channel"
+                reason = "the writer runs on its own thread, never the editor thread, and has \
+                          nothing to do until a payload arrives; the driver ends it by closing \
+                          the payload channel"
             )]
             let framed = match payloads.recv() {
                 Ok(framed) => framed,
