@@ -5,15 +5,19 @@
 //! editor's next document notification fills the pipe buffer and the write
 //! blocks part-way through the payload. Its definition modes keep reading
 //! instead and never answer a request: one holds the definition request
-//! forever, the other exits under it.
+//! forever, the other exits under it. Its helper modes also start a second
+//! process that inherits the server's pipes.
 //!
 //! Compiled with `rustc` by `tests/lsp_liveness_test.rs`; it is a fixture rather
 //! than a Cargo target so it never ends up in what Ordex ships.
 
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read, Write};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the process lingers after answering, holding its stdin unread.
 const WEDGE_DURATION: Duration = Duration::from_secs(120);
@@ -26,6 +30,15 @@ const SIGNAL_DIRECTORY_VARIABLE: &str = "ORDEX_FAKE_LSP_SIGNAL_DIR";
 
 /// File the server creates once it holds a definition request it will not answer.
 const REQUEST_PENDING_FILE: &str = "definition-pending";
+
+/// File the helper process grows by one byte per beat for as long as it runs.
+const HELPER_HEARTBEAT_FILE: &str = "helper-heartbeat";
+
+/// Time between two heartbeats of the helper process.
+const HELPER_BEAT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Argument that makes this program run as the helper process.
+const HELPER_ARGUMENT: &str = "helper";
 
 /// Request id the server uses for the capability registration it sends itself.
 const REGISTRATION_REQUEST_ID: u32 = 9001;
@@ -45,6 +58,15 @@ enum WedgePoint {
     /// Keep reading but never answer, and exit on the first definition request,
     /// which closes the transport under that request.
     ExitOnDefinition,
+    /// Like `DocumentOpen`, with a helper in the server's process group that
+    /// holds both pipes.
+    HelperInGroup,
+    /// Like `DocumentOpen`, with a helper in its own process group that holds
+    /// both pipes.
+    HelperOutsideGroup,
+    /// Like `ExitOnDefinition`, with a helper in its own process group that
+    /// holds only stdout.
+    ExitOnDefinitionWithHelper,
 }
 
 impl WedgePoint {
@@ -56,8 +78,63 @@ impl WedgePoint {
             "watched_files" => Self::WatchedFiles,
             "unanswered_definition" => Self::UnansweredDefinition,
             "exit_on_definition" => Self::ExitOnDefinition,
+            "helper_in_group" => Self::HelperInGroup,
+            "helper_outside_group" => Self::HelperOutsideGroup,
+            "exit_on_definition_with_helper" => Self::ExitOnDefinitionWithHelper,
             _ => Self::Handshake,
         }
+    }
+
+    /// Start the helper process this wedge point asks for, if it asks for one.
+    fn start_helper(&self) {
+        match self {
+            Self::HelperInGroup => start_helper(false, Stdio::inherit()),
+            Self::HelperOutsideGroup => start_helper(true, Stdio::inherit()),
+            Self::ExitOnDefinitionWithHelper => start_helper(true, Stdio::null()),
+            Self::Handshake
+            | Self::DocumentOpen
+            | Self::WatchedFiles
+            | Self::UnansweredDefinition
+            | Self::ExitOnDefinition => {}
+        }
+    }
+}
+
+/// Return the directory the test exchanges signal files through, when it named one.
+fn signal_directory() -> Option<PathBuf> {
+    std::env::var_os(SIGNAL_DIRECTORY_VARIABLE).map(PathBuf::from)
+}
+
+/// Start a second process that inherits stdout, and `stdin` as given.
+///
+/// `own_group` moves it to its own process group, out of reach of a signal sent
+/// to the server's group.
+fn start_helper(own_group: bool, stdin: Stdio) {
+    let heartbeat = signal_directory()
+        .expect("helper modes need a signal directory")
+        .join(HELPER_HEARTBEAT_FILE);
+    File::create(&heartbeat).expect("create the heartbeat file");
+    let mut command = Command::new(std::env::current_exe().expect("find this program"));
+    command.arg(HELPER_ARGUMENT).arg(&heartbeat).stdin(stdin);
+    if own_group {
+        command.process_group(0);
+    }
+    command.spawn().expect("start the helper process");
+}
+
+/// Beat into `heartbeat` until the test removes it, holding the inherited pipes open.
+fn run_helper(heartbeat: &Path) {
+    let deadline = Instant::now() + WEDGE_DURATION;
+    while Instant::now() < deadline {
+        // Opening without `create` fails once the test has cleaned its directory up.
+        let beat = OpenOptions::new()
+            .append(true)
+            .open(heartbeat)
+            .and_then(|mut file| file.write_all(b"."));
+        if beat.is_err() {
+            return;
+        }
+        thread::sleep(HELPER_BEAT_INTERVAL);
     }
 }
 
@@ -124,15 +201,22 @@ fn read_until_document_open(stdin: &mut impl BufRead) -> bool {
 
 /// Tell the test that a definition request is now pending, when it asked to know.
 fn announce_pending_request() {
-    if let Some(signal_directory) = std::env::var_os(SIGNAL_DIRECTORY_VARIABLE).map(PathBuf::from)
-    {
+    if let Some(signal_directory) = signal_directory() {
         let _ = std::fs::write(signal_directory.join(REQUEST_PENDING_FILE), b"");
     }
 }
 
 /// Answer `initialize`, then hold stdin unread until the editor gives up on us.
 fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|argument| argument == HELPER_ARGUMENT) {
+        let heartbeat = arguments.next().expect("the helper needs a heartbeat file");
+        run_helper(Path::new(&heartbeat));
+        return;
+    }
+
     let wedge_point = WedgePoint::from_environment();
+    wedge_point.start_helper();
     let mut stdin = std::io::stdin().lock();
     let Some(body) = read_message(&mut stdin) else {
         return;
@@ -148,7 +232,7 @@ fn main() {
 
     match wedge_point {
         WedgePoint::Handshake => {}
-        WedgePoint::DocumentOpen => {
+        WedgePoint::DocumentOpen | WedgePoint::HelperInGroup | WedgePoint::HelperOutsideGroup => {
             if !read_until_document_open(&mut stdin) {
                 return;
             }
@@ -178,7 +262,7 @@ fn main() {
             }
             return;
         }
-        WedgePoint::ExitOnDefinition => {
+        WedgePoint::ExitOnDefinition | WedgePoint::ExitOnDefinitionWithHelper => {
             while let Some(body) = read_message(&mut stdin) {
                 if body.contains("textDocument/definition") {
                     // Returning closes both pipes, which is how the editor
