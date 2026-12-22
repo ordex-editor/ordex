@@ -1,50 +1,29 @@
 //! Rust-specific workspace detection helpers.
 
 use super::{ProjectRootKind, ProjectWorkspace, WorkspaceError};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[allow(
-    clippy::disallowed_types,
-    reason = "only the editor thread uses the workspace cache, and each use is one lookup or \
-              insert, released before Cargo runs"
-)]
-use std::sync::{Mutex, OnceLock};
+use std::process::{Command, Output};
 use std::time::SystemTime;
 
-/// One remembered Cargo resolution together with the manifest state behind it.
-struct RememberedWorkspace {
-    /// Manifest modification time observed when this entry was resolved.
-    manifest_modified: Option<SystemTime>,
-    /// Workspace Cargo reported for that manifest.
-    workspace: ProjectWorkspace,
-}
+/// What the overlay says while Cargo has not named the workspace yet.
+pub(super) const WAITING_STATUS: &str = "waiting for cargo metadata";
 
-/// Return the store of Cargo resolutions already paid for in this process.
-///
-/// Every navigation, completion, and document sync resolves the edited file's
-/// project again, so spawning Cargo each time would cost far more than the
-/// request it precedes.
-#[allow(
-    clippy::disallowed_types,
-    reason = "a static needs a Sync type although only the editor thread uses this cache; each \
-              use is one lookup or insert, released before Cargo runs"
-)]
-fn remembered_workspaces() -> &'static Mutex<HashMap<PathBuf, RememberedWorkspace>> {
-    static WORKSPACES: OnceLock<Mutex<HashMap<PathBuf, RememberedWorkspace>>> = OnceLock::new();
-    WORKSPACES.get_or_init(|| Mutex::new(HashMap::new()))
+/// Project description found by walking up from one Rust file.
+pub(super) enum RustProject {
+    /// A `rust-project.json` that names its own workspace.
+    Described(ProjectWorkspace),
+    /// The nearest Cargo manifest, whose workspace only Cargo can name.
+    CargoManifest(PathBuf),
 }
 
 /// Return the modification time `manifest_path` reports, when it has one.
-fn manifest_modified(manifest_path: &Path) -> Option<SystemTime> {
+pub(super) fn manifest_modified(manifest_path: &Path) -> Option<SystemTime> {
     fs::metadata(manifest_path).ok()?.modified().ok()
 }
 
-/// Walk upward from one directory until a supported Rust project root is found.
-pub(super) fn detect_workspace_from_dir(
-    start_dir: &Path,
-) -> Result<Option<ProjectWorkspace>, WorkspaceError> {
+/// Walk upward from one directory until a supported Rust project is found.
+pub(super) fn locate_project(start_dir: &Path) -> Result<Option<RustProject>, WorkspaceError> {
     let mut package_manifest = None;
     for ancestor in start_dir.ancestors() {
         // `rust-project.json` is an explicit rust-analyzer project description,
@@ -59,86 +38,36 @@ pub(super) fn detect_workspace_from_dir(
                         error: error.to_string(),
                     })?;
             let marker_path = rust_project.canonicalize().unwrap_or(rust_project);
-            return Ok(Some(ProjectWorkspace {
+            return Ok(Some(RustProject::Described(ProjectWorkspace {
                 root_path,
                 kind: ProjectRootKind::RustProjectJson,
                 marker_path,
-            }));
+            })));
         }
 
-        // Keep the nearest Cargo manifest as a fallback root, then let Cargo
-        // metadata refine it to the real workspace root when Cargo is available.
+        // Keep the nearest Cargo manifest, since Cargo resolves the real
+        // workspace root from there.
         let cargo_toml = ancestor.join("Cargo.toml");
         if package_manifest.is_none() && cargo_toml.is_file() {
-            package_manifest = Some((ancestor.to_path_buf(), cargo_toml));
+            package_manifest = Some(cargo_toml);
         }
     }
-    if let Some((root_dir, manifest_path)) = package_manifest {
-        return resolve_cargo_workspace(&root_dir, &manifest_path).map(Some);
-    }
-    Ok(None)
+    Ok(package_manifest.map(RustProject::CargoManifest))
 }
 
-/// Return whether one command name resolves from the current process `PATH`.
+/// Return whether the current process `PATH` offers a `cargo` command.
 ///
-/// Returns `true` when `program` resolves to an executable path, and `false`
-/// when the current process environment does not expose that command.
-fn command_available(program: &str) -> bool {
+/// Returns `true` when one `PATH` entry contains a `cargo` file, and `false`
+/// when none does or `PATH` is unset.
+pub(super) fn cargo_available() -> bool {
     std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("cargo").is_file()))
 }
 
-/// Resolve one Cargo-backed root, reusing the previous answer for one manifest.
-///
-/// A manifest keeps the same workspace until it is edited, so the resolution is
-/// remembered and only recomputed once its modification time moves. Failures
-/// stay unremembered so a transient Cargo error does not stick for the session.
-fn resolve_cargo_workspace(
-    root_dir: &Path,
-    manifest_path: &Path,
-) -> Result<ProjectWorkspace, WorkspaceError> {
-    let modified = manifest_modified(manifest_path);
-    {
-        let remembered = remembered_workspaces()
-            .lock()
-            .expect("lock remembered workspaces");
-        if let Some(entry) = remembered.get(manifest_path)
-            && entry.manifest_modified == modified
-        {
-            return Ok(entry.workspace.clone());
-        }
-    }
-    let workspace = query_cargo_workspace(root_dir, manifest_path)?;
-    remembered_workspaces()
-        .lock()
-        .expect("lock remembered workspaces")
-        .insert(
-            manifest_path.to_path_buf(),
-            RememberedWorkspace {
-                manifest_modified: modified,
-                workspace: workspace.clone(),
-            },
-        );
-    Ok(workspace)
-}
-
-/// Ask Cargo which workspace owns `manifest_path`, falling back when it cannot.
-///
-/// Callers reach this from the editor's own thread, so a Cargo invocation that
-/// does not return promptly stops the editor until it does.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a known gap: this waits for Cargo on the editor thread with no time limit, until \
-              workspace detection moves to a worker thread"
-)]
-fn query_cargo_workspace(
-    root_dir: &Path,
-    manifest_path: &Path,
-) -> Result<ProjectWorkspace, WorkspaceError> {
-    if !command_available("cargo") {
-        return build_cargo_workspace(root_dir, manifest_path);
-    }
-    let output = Command::new("cargo")
+/// Build the command that asks Cargo which workspace owns `manifest_path`.
+pub(super) fn metadata_command(manifest_path: &Path) -> Command {
+    let mut command = Command::new("cargo");
+    command
         .args([
             "metadata",
             "--format-version",
@@ -146,55 +75,49 @@ fn query_cargo_workspace(
             "--no-deps",
             "--manifest-path",
         ])
-        .arg(manifest_path)
-        .output()
-        .map_err(|error| WorkspaceError::CargoMetadata {
-            manifest_path: manifest_path.to_path_buf(),
-            error: error.to_string(),
-        })?;
-    if !output.status.success() {
-        return Err(WorkspaceError::CargoMetadata {
-            manifest_path: manifest_path.to_path_buf(),
-            error: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    let parsed = json::parse(&String::from_utf8_lossy(&output.stdout)).map_err(|error| {
-        WorkspaceError::CargoMetadata {
-            manifest_path: manifest_path.to_path_buf(),
-            error: error.to_string(),
-        }
-    })?;
-    // Cargo can resolve the true workspace root for member crates, but keep the
-    // manifest directory as a production-style fallback if metadata is incomplete.
-    let Some(workspace_root) = parsed["workspace_root"].as_str() else {
-        return build_cargo_workspace(root_dir, manifest_path);
-    };
-    let root_path = PathBuf::from(workspace_root)
-        .canonicalize()
-        .map_err(|error| WorkspaceError::CargoMetadata {
-            manifest_path: manifest_path.to_path_buf(),
-            error: error.to_string(),
-        })?;
-    Ok(ProjectWorkspace {
-        root_path,
-        kind: ProjectRootKind::CargoWorkspace,
-        marker_path: manifest_path
-            .canonicalize()
-            .unwrap_or_else(|_| manifest_path.to_path_buf()),
-    })
+        .arg(manifest_path);
+    command
 }
 
-/// Build one Cargo-backed project root directly from the discovered manifest path.
-fn build_cargo_workspace(
+/// Read the workspace of `manifest_path` from what `cargo metadata` printed.
+pub(super) fn workspace_from_metadata(
+    manifest_path: &Path,
+    output: &Output,
+) -> Result<ProjectWorkspace, WorkspaceError> {
+    if !output.status.success() {
+        return Err(WorkspaceError::cargo_metadata(
+            manifest_path,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ));
+    }
+    let parsed = json::parse(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|error| WorkspaceError::cargo_metadata(manifest_path, error))?;
+    // Cargo can resolve the true workspace root for member crates, but keep the
+    // manifest directory as a production-style fallback if metadata is incomplete.
+    match parsed["workspace_root"].as_str() {
+        Some(workspace_root) => cargo_workspace(Path::new(workspace_root), manifest_path),
+        None => workspace_beside_manifest(manifest_path),
+    }
+}
+
+/// Treat the directory of `manifest_path` as the workspace root.
+pub(super) fn workspace_beside_manifest(
+    manifest_path: &Path,
+) -> Result<ProjectWorkspace, WorkspaceError> {
+    cargo_workspace(
+        manifest_path.parent().unwrap_or(manifest_path),
+        manifest_path,
+    )
+}
+
+/// Build the canonical Cargo-backed workspace rooted at `root_dir`.
+fn cargo_workspace(
     root_dir: &Path,
     manifest_path: &Path,
 ) -> Result<ProjectWorkspace, WorkspaceError> {
     let root_path = root_dir
         .canonicalize()
-        .map_err(|error| WorkspaceError::CargoMetadata {
-            manifest_path: manifest_path.to_path_buf(),
-            error: error.to_string(),
-        })?;
+        .map_err(|error| WorkspaceError::cargo_metadata(manifest_path, error))?;
     Ok(ProjectWorkspace {
         root_path,
         kind: ProjectRootKind::CargoWorkspace,
