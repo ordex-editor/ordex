@@ -140,19 +140,6 @@ pub(crate) struct SessionEventSenders {
 }
 
 impl SessionEventSenders {
-    /// Build senders whose receivers are already gone, for sessions nobody observes.
-    #[cfg(test)]
-    pub(crate) fn detached() -> Self {
-        let (progress, _) = mpsc::channel();
-        let (diagnostics, _) = mpsc::channel();
-        let (session, _) = mpsc::channel();
-        Self {
-            progress,
-            diagnostics,
-            session,
-        }
-    }
-
     /// Tag one session event with its origin and forward it to the matching channel.
     fn emit(
         &self,
@@ -1258,17 +1245,6 @@ impl<'a> LookupAttempts<'a> {
 }
 
 impl SessionHandle {
-    /// Create one lazily-started language-server session for `workspace`.
-    #[cfg(test)]
-    pub(crate) fn new(workspace: ProjectWorkspace, server: &'static LspServerDescriptor) -> Self {
-        Self::new_with_configuration(
-            workspace,
-            server,
-            Arc::new(LspConfigurationStore::default()),
-            SessionEventSenders::detached(),
-        )
-    }
-
     /// Create one session with one explicit configuration snapshot.
     ///
     /// The server itself starts with the first command that needs it.
@@ -1633,13 +1609,12 @@ impl SessionClient {
                     }
                     return Ok(answer);
                 }
-                Err(error) if error.is_transient() => {
-                    if self.retry_transient_lookup_failure(&mut attempts)? {
+                Err(error) => {
+                    if error.is_transient() && self.retry_transient_lookup_failure(&mut attempts)? {
                         continue;
                     }
                     return Err(error);
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -1700,13 +1675,12 @@ impl SessionClient {
                     }
                     return Ok(items);
                 }
-                Err(error) if error.is_transient() => {
-                    if self.retry_transient_lookup_failure(&mut attempts)? {
+                Err(error) => {
+                    if error.is_transient() && self.retry_transient_lookup_failure(&mut attempts)? {
                         continue;
                     }
                     return Err(error);
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -1750,13 +1724,12 @@ impl SessionClient {
                     }
                     return Ok(None);
                 }
-                Err(error) if error.is_transient() => {
-                    if self.retry_transient_lookup_failure(&mut attempts)? {
+                Err(error) => {
+                    if error.is_transient() && self.retry_transient_lookup_failure(&mut attempts)? {
                         continue;
                     }
                     return Err(error);
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -2168,7 +2141,7 @@ impl SessionDriver {
                 }
                 DriverMessage::QueueDiagnosticRefresh => self.queue_diagnostic_refresh(),
                 DriverMessage::TakeDiagnosticRefresh { reply } => {
-                    let _ = reply.send(self.take_diagnostic_refresh());
+                    send_to_client(&reply, self.take_diagnostic_refresh());
                 }
                 DriverMessage::DiagnosticRefreshFinished => self.finish_diagnostic_refresh(),
                 #[cfg(test)]
@@ -2220,7 +2193,7 @@ impl SessionDriver {
         self.readiness_waiters.retain(|waiter| {
             let answer = idle || waiter.deadline <= now;
             if answer {
-                let _ = waiter.reply.send(readiness);
+                send_to_client(&waiter.reply, readiness);
             }
             !answer
         });
@@ -2267,11 +2240,7 @@ impl SessionDriver {
     /// Allocate the next JSON-RPC request id for this session.
     fn take_request_id(&mut self) -> u64 {
         let request_id = self.next_request_id;
-        self.next_request_id = if request_id == u64::MAX {
-            1
-        } else {
-            request_id + 1
-        };
+        self.next_request_id = request_id.wrapping_add(1);
         request_id
     }
 
@@ -2337,7 +2306,7 @@ impl SessionDriver {
                 let outcome = self
                     .sync_document(&request, mode)
                     .map(|sent| SyncOutcome { sent, started });
-                let _ = reply.send(outcome);
+                send_to_client(&reply, outcome);
             }
             DriverMessage::CloseDocument { file_path } => {
                 let _ = self.close_document(&file_path);
@@ -2378,7 +2347,7 @@ impl SessionDriver {
             match self.prepare_lookup(&file_path, document.as_ref(), force_full, &request) {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    let _ = reply.send(Err(error));
+                    send_to_client(&reply, Err(error));
                     return;
                 }
             };
@@ -2451,7 +2420,7 @@ impl SessionDriver {
         if let Some(PendingRequest::Lookup { reply, .. }) =
             self.pending_requests.remove(&request_id)
         {
-            let _ = reply.send(Err(SessionError::Superseded(kind)));
+            send_to_client(&reply, Err(SessionError::Superseded(kind)));
         }
         // Stale work must not hold up newer requests and saves on the server.
         let _ = self.send_payload(&cancel_request_notification(request_id));
@@ -2482,7 +2451,7 @@ impl SessionDriver {
         let Some((identifier, previous_result_id)) = request else {
             // A server without pull support pushes its diagnostics, and a closed document
             // has none, so the pull succeeds with nothing to request.
-            let _ = reply.send(Ok(()));
+            send_to_client(&reply, Ok(()));
             return;
         };
         let request_id = self.take_request_id();
@@ -2511,7 +2480,6 @@ impl SessionDriver {
         pending: PendingRequest,
         response: Result<Option<json::JsonValue>, SessionError>,
     ) {
-        // A client that stopped waiting has nobody left to tell.
         match pending {
             PendingRequest::Lookup {
                 reply,
@@ -2531,7 +2499,7 @@ impl SessionDriver {
                 } else {
                     None
                 };
-                let _ = reply.send(Ok(LookupReply {
+                let lookup_reply = LookupReply {
                     response,
                     applied_edit,
                     context: ReplyContext {
@@ -2540,7 +2508,8 @@ impl SessionDriver {
                         startup_ready_before_request,
                         readiness: self.state.readiness(),
                     },
-                }));
+                };
+                send_to_client(&reply, Ok(lookup_reply));
             }
             PendingRequest::Diagnostics {
                 file_path,
@@ -2549,10 +2518,10 @@ impl SessionDriver {
             } => {
                 let outcome =
                     response.and_then(|result| self.apply_diagnostics(&file_path, version, result));
-                let _ = reply.send(outcome);
+                send_to_client(&reply, outcome);
             }
             PendingRequest::Shutdown { reply } => {
-                let _ = reply.send(());
+                send_to_client(&reply, ());
             }
         }
     }
@@ -2995,15 +2964,14 @@ impl SessionDriver {
         }
         self.pending_completion = None;
         self.pending_signature_help = None;
-        // A client that stopped waiting has nobody left to tell.
         for (_, pending) in self.pending_requests.drain() {
             let error = SessionError::Server(failure.to_string());
             match pending {
                 PendingRequest::Lookup { reply, .. } => {
-                    let _ = reply.send(Err(error));
+                    send_to_client(&reply, Err(error));
                 }
                 PendingRequest::Diagnostics { reply, .. } => {
-                    let _ = reply.send(Err(error));
+                    send_to_client(&reply, Err(error));
                 }
                 PendingRequest::Shutdown { .. } => {}
             }
@@ -3016,16 +2984,15 @@ impl SessionDriver {
 /// Commands that expect no answer are dropped, which is all a session without
 /// a server can do with them.
 fn fail_command(command: DriverMessage, error: SessionError) {
-    // A client that stopped waiting has nobody left to tell.
     match command {
         DriverMessage::Lookup(command) => {
-            let _ = command.reply.send(Err(error));
+            send_to_client(&command.reply, Err(error));
         }
         DriverMessage::PullDiagnostics { reply, .. } => {
-            let _ = reply.send(Err(error));
+            send_to_client(&reply, Err(error));
         }
         DriverMessage::SyncDocument { reply, .. } => {
-            let _ = reply.send(Err(error));
+            send_to_client(&reply, Err(error));
         }
         _ => {}
     }
@@ -3037,9 +3004,16 @@ fn fail_command(command: DriverMessage, error: SessionError) {
 /// pull diagnostics for and nothing to notify.
 fn answer_without_server(command: DriverMessage) {
     if let DriverMessage::PullDiagnostics { reply, .. } = command {
-        // A client that stopped waiting has nobody left to tell.
-        let _ = reply.send(Ok(()));
+        send_to_client(&reply, Ok(()));
     }
+}
+
+/// Send `answer` to the client waiting on `reply`.
+///
+/// A client whose bounded wait already ended has dropped its receiver, so the answer is discarded.
+/// Each reply channel carries one answer, so the send never blocks.
+fn send_to_client<T>(reply: &SyncSender<T>, answer: T) {
+    let _ = reply.send(answer);
 }
 
 /// What the reader and writer threads need to report to their driver.
@@ -3268,6 +3242,33 @@ mod tests {
             .expect("the worker should finish")
     }
 
+    /// Build event senders whose receivers are already dropped.
+    ///
+    /// Sessions in these tests run without an LspManager, so their events have no receiver.
+    fn detached_event_senders() -> SessionEventSenders {
+        let (progress, _) = mpsc::channel();
+        let (diagnostics, _) = mpsc::channel();
+        let (session, _) = mpsc::channel();
+        SessionEventSenders {
+            progress,
+            diagnostics,
+            session,
+        }
+    }
+
+    /// Create a session for `workspace` with the default configuration and no event receivers.
+    fn test_session(
+        workspace: ProjectWorkspace,
+        server: &'static LspServerDescriptor,
+    ) -> SessionHandle {
+        SessionHandle::new_with_configuration(
+            workspace,
+            server,
+            Arc::new(LspConfigurationStore::default()),
+            detached_event_senders(),
+        )
+    }
+
     /// Build one driver for `workspace` whose mailbox nobody serves.
     fn idle_driver(workspace: ProjectWorkspace) -> SessionDriver {
         let (mailbox, _receiver) = mpsc::channel();
@@ -3275,7 +3276,7 @@ mod tests {
             workspace.root_path,
             &RUST_ANALYZER,
             Arc::new(LspConfigurationStore::default()),
-            SessionEventSenders::detached(),
+            detached_event_senders(),
             mailbox,
         )
     }
@@ -3444,7 +3445,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
 
         // Warm the session first so the lookup exercises the post-startup path
         // where a fresh sync alone must not keep empty completion retries alive.
@@ -3629,7 +3630,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
         let request = NavigationLookupRequest {
             document: DocumentSyncRequest {
                 file_path: file_path.clone(),
@@ -3689,7 +3690,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
         let request = SignatureHelpLookupRequest {
             document: DocumentSyncRequest {
                 file_path,
@@ -3730,7 +3731,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
 
         // Warm the session first so the lookup runs against a server whose
         // startup status has already been observed.
@@ -3797,7 +3798,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
 
         let warm_request = DocumentSyncRequest {
             file_path: file_path.clone(),
@@ -3854,7 +3855,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
 
         let open_request = DocumentSyncRequest {
             file_path: file_path.clone(),
@@ -3914,7 +3915,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
         let workers = 8;
         let rounds = 12;
         let next_version = Arc::new(std::sync::atomic::AtomicI32::new(1));
@@ -4022,7 +4023,7 @@ mod tests {
         );
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
         let request = NavigationLookupRequest {
             document: DocumentSyncRequest {
                 file_path: file_path.clone(),
@@ -4074,7 +4075,7 @@ mod tests {
         write_fake_rust_analyzer(&tree, &FakeRustAnalyzerConfig::diagnostics_only(&log_path));
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
         let file_path = tree.path().join("src/main.rs");
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
         let fresh_request = DocumentSyncRequest {
             file_path: file_path.clone(),
             version: 5,
@@ -4119,7 +4120,7 @@ mod tests {
             .nth(rename_line)
             .and_then(|line| line.find("helper_value"))
             .expect("helper_value definition column");
-        let session = SessionHandle::new(
+        let session = test_session(
             ProjectWorkspace {
                 root_path: workspace_root.clone(),
                 kind: ProjectRootKind::CargoWorkspace,
@@ -4241,7 +4242,7 @@ mod tests {
         let tree = temp_workspace();
         write_non_reading_rust_analyzer(&tree);
         let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
-        let session = SessionHandle::new(tree_workspace(&tree), &RUST_ANALYZER);
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
         let file_path = tree.path().join("src/main.rs");
         let request = NavigationLookupRequest {
             document: DocumentSyncRequest {
