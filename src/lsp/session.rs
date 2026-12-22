@@ -76,14 +76,18 @@ impl SessionCapabilities {
             .map(str::to_string)
     }
 
-    /// Return the longest completion trigger text the server advertised.
+    /// Return the length, in characters, of the longest completion trigger the server advertised.
+    ///
+    /// Returns 0 when the server advertises no completion support.
     pub(crate) fn max_completion_trigger_chars(&self) -> usize {
         self.completion
             .as_ref()
             .map_or(0, CompletionProvider::max_trigger_text_chars)
     }
 
-    /// Return the longest signature-help trigger text the server advertised.
+    /// Return the length, in characters, of the longest signature-help trigger the server sends.
+    ///
+    /// Returns 0 when the server advertises no signature-help support.
     pub(crate) fn max_signature_help_trigger_chars(&self) -> usize {
         self.signature_help
             .as_ref()
@@ -156,7 +160,8 @@ impl SessionEventSenders {
         workspace_root: &Path,
         server: &'static LspServerDescriptor,
     ) {
-        // A manager that is gone has nobody left to show events to.
+        // A send fails only once the LspManager has dropped its receivers while the
+        // editor shuts down, when nothing displays events anymore.
         match event {
             SessionEvent::Progress(notification) => {
                 let _ = self.progress.send(LspProgressEvent {
@@ -431,8 +436,8 @@ struct SessionState {
     completion_provider: Option<CompletionProvider>,
     /// Advertised signature-help provider metadata from initialize, if any.
     signature_help_provider: Option<SignatureHelpProvider>,
-    /// Whether a `workspace/diagnostic/refresh` request arrived and still needs
-    /// one follow-up pull pass for the currently tracked open documents.
+    /// Whether a `workspace/diagnostic/refresh` request arrived and the open documents'
+    /// diagnostics still need pulling again.
     pending_diagnostic_refresh: bool,
     /// Whether the session has seen enough startup traffic to treat lookups as warm.
     startup_ready: bool,
@@ -445,8 +450,9 @@ struct SessionState {
 }
 
 impl SessionState {
-    /// Extra retry window after the latest progress event so lookups can bridge
-    /// the short gap between the visible progress ending and definitions resolving.
+    /// How long after the server's latest progress event an empty lookup answer is still retried.
+    ///
+    /// A server can report its indexing done just before its answers include the indexed symbols.
     const RECENT_PROGRESS_RETRY_WINDOW: Duration = Duration::from_millis(500);
 
     /// Build the state of a session whose server has not started yet.
@@ -467,10 +473,10 @@ impl SessionState {
         }
     }
 
-    /// Forget every piece of bookkeeping that belonged to one server process.
+    /// Forget what the previous server process knew, before the session starts a new one.
     ///
-    /// Documents, capabilities, and in-flight request state describe the process
-    /// that carried them, so a session only ever holds them for its current child.
+    /// A restarted server has no open documents, capabilities or file watchers, so the session
+    /// must send it `didOpen` again rather than `didChange` for documents it never saw.
     fn reset(&mut self) {
         *self = Self::new();
     }
@@ -937,7 +943,7 @@ enum PendingRequest {
     Shutdown { reply: SyncSender<()> },
 }
 
-/// One open document a diagnostics refresh pass pulls again.
+/// One open document whose diagnostics a diagnostics refresh pulls again.
 struct RefreshDocument {
     /// Canonical path of the document.
     file_path: PathBuf,
@@ -955,7 +961,8 @@ struct ReadinessWaiter {
 
 /// One message in a session driver's mailbox.
 enum DriverMessage {
-    /// Sync one lookup's document when given, then send its request, as one step.
+    /// Send one lookup request, first bringing the server's copy of the looked-up document
+    /// to the editor's snapshot.
     Lookup(LookupCommand),
     /// Pull diagnostics for one open document when the server supports them.
     PullDiagnostics {
@@ -971,15 +978,15 @@ enum DriverMessage {
         deadline: Instant,
         reply: SyncSender<Readiness>,
     },
-    /// Supersede the in-flight completion, which a save must not wait behind.
+    /// Supersede the in-flight completion, so the server can move on to the next messages.
     CancelCompletion,
-    /// Remember that a cancelled diagnostics pull needs a later refresh pass.
+    /// Remember that a cancelled diagnostics pull must be repeated by a later diagnostics refresh.
     QueueDiagnosticRefresh,
     /// Answer with the documents a pending refresh covers, or `None` once none is pending.
     TakeDiagnosticRefresh {
         reply: SyncSender<Option<Vec<RefreshDocument>>>,
     },
-    /// The refresh pass the manager started has ended.
+    /// The diagnostics refresh the manager ran after `DiagnosticRefreshRequested` has ended.
     DiagnosticRefreshFinished,
     /// Run one closure against the session state, so tests can observe and arrange it.
     #[cfg(test)]
@@ -999,12 +1006,17 @@ enum DriverMessage {
         path: PathBuf,
         kind: LspFileChangeKind,
     },
-    /// One message the reader thread of transport `generation` decoded.
+    /// A message the server sent, decoded by the reader thread.
+    ///
+    /// `generation` names the transport it came from, so the driver ignores a stopped server.
     Inbound {
         generation: u64,
         message: ServerMessage,
     },
-    /// Bytes the writer thread of transport `generation` handed to the server.
+    /// The writer thread finished writing `length` bytes to the server's stdin.
+    ///
+    /// The driver subtracts them from the outbound backlog, whose growth reveals a server that
+    /// stopped reading.
     Written { generation: u64, length: usize },
     /// The reader or writer thread of transport `generation` hit end of stream.
     TransportClosed { generation: u64 },
@@ -1166,7 +1178,8 @@ struct SessionDriver {
     pending_signature_help: Option<u64>,
     /// Clients waiting for the server to become idle.
     readiness_waiters: Vec<ReadinessWaiter>,
-    /// Whether the manager was asked for a refresh pass that has not finished yet.
+    /// Whether the manager is still running the diagnostics refresh this driver announced,
+    /// so further refresh requests are not announced again.
     diagnostic_refresh_claimed: bool,
 }
 
@@ -1392,7 +1405,7 @@ impl SessionClient {
     /// Parameter hints must disappear promptly, so this stays far below the
     /// budget the other lookups use.
     const MAX_SIGNATURE_HELP_READINESS_ATTEMPTS: usize = 4;
-    /// Pulls one refresh pass may repeat while the server keeps asking for more.
+    /// Passes one diagnostics refresh may run while the server keeps asking for more.
     const MAX_DIAGNOSTIC_REFRESH_PASSES: usize = 4;
 
     /// Hand one message to the driver without waiting for it.
@@ -1404,8 +1417,9 @@ impl SessionClient {
 
     /// Send one command and wait for the driver's answer, for at most `window` when given.
     ///
-    /// This is the one place a client waits on the driver. Returns `Ok(None)`
-    /// when `window` passed before the answer arrived.
+    /// Every client wait goes through here. Waiting never blocks the editor, because a
+    /// `SessionClient` only exists on a worker thread that `SessionHandle::spawn_worker` started.
+    /// Returns `Ok(None)` when `window` passed before the answer arrived.
     fn call<T>(
         &self,
         command: impl FnOnce(SyncSender<T>) -> DriverMessage,
@@ -1430,6 +1444,8 @@ impl SessionClient {
     }
 
     /// Send one command and wait for the driver's answer for as long as the driver lives.
+    ///
+    /// Waiting is safe because only worker threads hold a `SessionClient`.
     fn ask<T>(
         &self,
         command: impl FnOnce(SyncSender<T>) -> DriverMessage,
@@ -1438,6 +1454,8 @@ impl SessionClient {
     }
 
     /// Synchronize one document snapshot into the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn sync_document(&self, request: &DocumentSyncRequest) -> Result<(), SessionError> {
         if self.synchronize_document(request)? {
             self.request_document_diagnostics(&request.file_path, request.version)?;
@@ -1446,11 +1464,14 @@ impl SessionClient {
     }
 
     /// Synchronize one document snapshot for a save lifecycle before `didSave`.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn sync_document_for_save(
         &self,
         request: &DocumentSyncRequest,
     ) -> Result<(), SessionError> {
-        // Save must not wait behind stale completion work.
+        // A server that handles messages in order would finish the stale completion
+        // before reading the save, which delays the diagnostics the save asks for.
         self.send(DriverMessage::CancelCompletion)?;
         self.synchronize_document(request).map(|_| ())
     }
@@ -1465,6 +1486,8 @@ impl SessionClient {
     }
 
     /// Execute one definition lookup against the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn lookup_definition(
         &self,
         request: &NavigationLookupRequest,
@@ -1473,6 +1496,8 @@ impl SessionClient {
     }
 
     /// Execute one references lookup against the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn lookup_references(
         &self,
         request: &NavigationLookupRequest,
@@ -1481,6 +1506,8 @@ impl SessionClient {
     }
 
     /// Execute one hover lookup against the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn lookup_hover(
         &self,
         request: &HoverLookupRequest,
@@ -1498,6 +1525,8 @@ impl SessionClient {
     }
 
     /// Execute one rename lookup against the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn lookup_rename(
         &self,
         request: &RenameLookupRequest,
@@ -1518,6 +1547,8 @@ impl SessionClient {
     }
 
     /// Execute one code-action lookup against the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn lookup_code_actions(
         &self,
         request: &CodeActionLookupRequest,
@@ -1536,6 +1567,8 @@ impl SessionClient {
     }
 
     /// Execute one navigation lookup with the retry policy the server needs.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     fn lookup_navigation(
         &self,
         request: &NavigationLookupRequest,
@@ -1568,8 +1601,15 @@ impl SessionClient {
 
     /// Run one lookup, asking again while answers stay empty or fail transiently.
     ///
-    /// `parse` turns the raw result into an answer, and `is_empty` decides which
-    /// answers may still hide a real result while the server warms up.
+    /// - `document`: the editor's snapshot of the document the lookup is about.
+    /// - `force_full_sync`: send that snapshot's whole text, even when the server has its version.
+    /// - `budget`: how long empty answers are retried, unless the workspace is still loading.
+    /// - `request`: builds the request for each attempt.
+    /// - `parse`: turns the raw result, and any edit pushed by `workspace/applyEdit`, into the
+    ///   answer.
+    /// - `is_empty`: decides which answers may still hide a real result while the server warms up.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     fn lookup_with_empty_retry<T>(
         &self,
         document: &DocumentSyncRequest,
@@ -1605,6 +1645,8 @@ impl SessionClient {
     }
 
     /// Execute one completion lookup against the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn lookup_completion(
         &self,
         request: &CompletionLookupRequest,
@@ -1640,6 +1682,7 @@ impl SessionClient {
                             false,
                             completion(None),
                         ) {
+                            // A newer completion can also replace this follow-up request.
                             Err(SessionError::Superseded(_)) => return Ok(Vec::new()),
                             invoked => invoked?,
                         };
@@ -1669,6 +1712,8 @@ impl SessionClient {
     }
 
     /// Execute one signature-help lookup against the running language server.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn lookup_signature_help(
         &self,
         request: &SignatureHelpLookupRequest,
@@ -1718,8 +1763,9 @@ impl SessionClient {
 
     /// Send the next request of one lookup and wait for its answer.
     ///
-    /// The first request carries the document, so the driver syncs it and asks
-    /// in one step that no other operation can come between.
+    /// The first request carries the editor's snapshot of the document, which the driver
+    /// syncs right before sending the request, so the server answers about that snapshot.
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     fn lookup(
         &self,
         attempts: &mut LookupAttempts<'_>,
@@ -1744,6 +1790,8 @@ impl SessionClient {
     }
 
     /// Send one lookup request, syncing `document` first when given, and wait for its answer.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     fn send_lookup(
         &self,
         file_path: &Path,
@@ -1764,7 +1812,8 @@ impl SessionClient {
 
     /// Have the driver bring the server's copy of one document up to `request`.
     ///
-    /// The driver starts the server first when none is running.
+    /// The driver starts the server first when none is running. Waits on the driver, which is
+    /// safe because only worker threads hold a `SessionClient`.
     fn sync_through_driver(
         &self,
         request: &DocumentSyncRequest,
@@ -1780,7 +1829,8 @@ impl SessionClient {
     /// Synchronize one document snapshot without issuing follow-up diagnostic requests.
     ///
     /// Returns `Ok(true)` when the snapshot advanced session state, and `Ok(false)`
-    /// when a newer synced version already made this request stale.
+    /// when a newer synced version already made this request stale. Waits on the driver, which
+    /// is safe because only worker threads hold a `SessionClient`.
     fn synchronize_document(&self, request: &DocumentSyncRequest) -> Result<bool, SessionError> {
         // Debounced background sync favors one coherent full-text snapshot over a
         // long queued edit batch so diagnostics always reflect the live buffer.
@@ -1797,6 +1847,8 @@ impl SessionClient {
     }
 
     /// Pull fresh diagnostics for one synchronized document when the server supports it.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn request_document_diagnostics(
         &self,
         file_path: &Path,
@@ -1822,8 +1874,8 @@ impl SessionClient {
                     self.await_startup_ready(Self::LOOKUP_RETRY_DELAY)?;
                 }
                 Err(SessionError::RequestCancelled(_)) => {
-                    // Once the bounded retry window expires, treat the cancelled pull
-                    // as best-effort and let a queued refresh pass repull later.
+                    // Once the bounded retry window expires, the cancelled pull is left
+                    // to a later diagnostics refresh, which pulls every open document again.
                     self.send(DriverMessage::QueueDiagnosticRefresh)?;
                     return Ok(());
                 }
@@ -1835,7 +1887,8 @@ impl SessionClient {
     /// Wait for the server to go quiet before the next request, for at most `timeout`.
     ///
     /// A server that reports a non-quiescent workspace keeps the wait open even
-    /// between progress tasks, because none of its answers are final.
+    /// between progress tasks, because none of its answers are final. Waiting is safe
+    /// because a `SessionClient` only exists on a worker thread.
     fn await_startup_ready(&self, timeout: Duration) -> Result<(), SessionError> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1863,10 +1916,14 @@ impl SessionClient {
         }
     }
 
-    /// Run the diagnostics refresh pass the driver asked the manager for.
+    /// Pull every open document's diagnostics again, as `workspace/diagnostic/refresh` asked.
+    ///
+    /// Each pass pulls the documents the driver hands out, and a refresh requested meanwhile gets
+    /// another pass.
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     pub(crate) fn refresh_diagnostics(&self) -> Result<(), SessionError> {
         let result = self.pull_refreshed_diagnostics();
-        // The driver asks for the next pass only once this one has ended.
+        // The driver announces the next refresh only once this one has ended.
         self.send(DriverMessage::DiagnosticRefreshFinished)?;
         result
     }
@@ -1874,13 +1931,15 @@ impl SessionClient {
     /// Wait before re-asking one lookup that answered empty, when that is still worth it.
     ///
     /// Returns `true` when the caller should ask again, and `false` once the
-    /// empty answer is final.
+    /// empty answer is final. Waiting is safe because only worker threads hold a `SessionClient`.
     fn retry_empty_lookup(
         &self,
         attempts: &mut LookupAttempts<'_>,
         synced_for_lookup: bool,
     ) -> Result<bool, SessionError> {
         let Some(latest) = attempts.latest_reply else {
+            // Every answered request sets `latest_reply`, so without one no empty answer
+            // exists to retry.
             return Ok(false);
         };
         let readiness = latest.readiness;
@@ -1919,6 +1978,7 @@ impl SessionClient {
     ///
     /// Returns `true` when the server may still be unable to answer and the
     /// caller should ask again, and `false` once an empty answer is final.
+    /// Waiting is safe because only worker threads hold a `SessionClient`.
     fn retry_signature_help_while_loading(
         &self,
         attempts: &mut LookupAttempts<'_>,
@@ -1967,7 +2027,7 @@ impl SessionClient {
     /// Prepare to re-ask one lookup that was cancelled or invalidated by an edit.
     ///
     /// Returns `true` when the caller should ask again, and `false` once the
-    /// retry budget is spent.
+    /// retry budget is spent. Waiting is safe because only worker threads hold a `SessionClient`.
     fn retry_transient_lookup_failure(
         &self,
         attempts: &mut LookupAttempts<'_>,
@@ -1997,6 +2057,8 @@ impl SessionClient {
     }
 
     /// Pull fresh diagnostics for all open documents while a refresh is pending.
+    ///
+    /// Waits on the driver, which is safe because only worker threads hold a `SessionClient`.
     fn pull_refreshed_diagnostics(&self) -> Result<(), SessionError> {
         // A refresh-triggered pull can itself prompt another refresh request, so
         // the loop is bounded to avoid spinning if a server keeps requeueing
@@ -2135,7 +2197,11 @@ impl SessionDriver {
         }
     }
 
-    /// Answer every client waiting for an idle server once it is idle.
+    /// Send the server's current readiness to every waiting client that should stop waiting.
+    ///
+    /// A client stops waiting when the server is idle or not running, or when the client's
+    /// deadline has passed. The driver checks after every message, because any message can
+    /// change the server's readiness.
     fn answer_readiness_waiters(&mut self) {
         if self.readiness_waiters.is_empty() {
             return;
@@ -2162,7 +2228,7 @@ impl SessionDriver {
 
     /// Remember that open documents need their diagnostics pulled again.
     ///
-    /// The manager hears about it once; repeats wait until its pass finishes.
+    /// The manager is told once, and requests that arrive during its refresh wait for its end.
     fn queue_diagnostic_refresh(&mut self) {
         self.state.pending_diagnostic_refresh = true;
         if !self.diagnostic_refresh_claimed {
@@ -2171,13 +2237,13 @@ impl SessionDriver {
         }
     }
 
-    /// Hand the refresh pass the open documents, if a refresh is still pending.
+    /// Hand out the open documents to pull again, if a diagnostics refresh is still pending.
     fn take_diagnostic_refresh(&mut self) -> Option<Vec<RefreshDocument>> {
         if !std::mem::take(&mut self.state.pending_diagnostic_refresh) {
             return None;
         }
-        // Refresh requests apply to every tracked document, so the pass pulls
-        // each at the editor version the server holds right now.
+        // A refresh request applies to every tracked document, so each one is pulled
+        // at the editor version the server holds right now.
         let documents = self
             .state
             .documents
@@ -2190,7 +2256,7 @@ impl SessionDriver {
         Some(documents)
     }
 
-    /// End one refresh pass, asking for another when refreshes arrived meanwhile.
+    /// End the manager's diagnostics refresh, and announce another one if requests arrived.
     fn finish_diagnostic_refresh(&mut self) {
         self.diagnostic_refresh_claimed = false;
         if self.state.pending_diagnostic_refresh {
@@ -2295,10 +2361,11 @@ impl SessionDriver {
         }
     }
 
-    /// Sync one lookup's document when given and send its request, as one step.
+    /// Send one lookup request, first syncing the editor's snapshot of the document it is about.
     ///
-    /// Nothing else the driver does can come between the two, so the request
-    /// always sees the snapshot it was asked about.
+    /// A lookup asks the server about a position in one document, such as a definition or a
+    /// completion. The driver handles one message at a time, so no other sync can reach the
+    /// server between the snapshot and the request, and the server answers about that snapshot.
     fn lookup(&mut self, command: LookupCommand, started: bool) {
         let LookupCommand {
             file_path,
@@ -2350,7 +2417,9 @@ impl SessionDriver {
         let _ = self.send_payload(&prepared.payload);
     }
 
-    /// Bring one lookup's document up to date and build its request.
+    /// Sync the editor's snapshot of the looked-up document when given, then build the request.
+    ///
+    /// Retries pass no snapshot when the server already holds the text they ask about.
     fn prepare_lookup(
         &mut self,
         file_path: &Path,
@@ -2377,6 +2446,8 @@ impl SessionDriver {
 
     /// Answer one in-flight request as superseded and ask the server to drop it.
     fn supersede(&mut self, request_id: u64, kind: SupersededRequestKind) {
+        // Only completion and signature-help lookups are superseded. The request is
+        // already gone when its answer arrived first, and then nobody waits for it.
         if let Some(PendingRequest::Lookup { reply, .. }) =
             self.pending_requests.remove(&request_id)
         {
@@ -2387,6 +2458,9 @@ impl SessionDriver {
     }
 
     /// Pull diagnostics for one open document when the server supports them.
+    ///
+    /// `reuse_result_id` sends the result id of the document's previous report, so the
+    /// server may answer that nothing changed instead of resending every diagnostic.
     fn pull_diagnostics(
         &mut self,
         file_path: PathBuf,
@@ -2406,6 +2480,8 @@ impl SessionDriver {
                 (provider.identifier.clone(), previous_result_id)
             });
         let Some((identifier, previous_result_id)) = request else {
+            // A server without pull support pushes its diagnostics, and a closed document
+            // has none, so the pull succeeds with nothing to request.
             let _ = reply.send(Ok(()));
             return;
         };
