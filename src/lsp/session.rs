@@ -517,6 +517,8 @@ impl SessionState {
     fn next_document_protocol_version(&self, file_path: &Path, request_version: i32) -> i32 {
         self.documents
             .get(file_path)
+            // Saturating takes 2^31 syncs of one open document in one server run, and
+            // wrapping would send a negative version that the server rejects as stale.
             .map(|previous| previous.protocol_version.saturating_add(1))
             // LSP document versions must stay positive, so the first sync uses
             // version 1 when the caller has not recorded any prior version yet.

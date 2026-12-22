@@ -4992,6 +4992,8 @@ impl EditorState {
     fn queue_lsp_change(&mut self, change: LspTextChange) {
         self.next_edit_generation = self.next_edit_generation.saturating_add(1);
         self.last_edit_generation = self.next_edit_generation;
+        // The version resets when the buffer is opened or reloaded, so saturating takes 2^31
+        // edits of one open buffer, and wrapping would make every later edit look stale.
         self.lsp_document_version = self.lsp_document_version.saturating_add(1);
         self.pending_lsp_changes.push(change);
         self.pending_lsp_sync_at = (!self.file_path.as_os_str().is_empty())
