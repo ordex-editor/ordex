@@ -390,7 +390,15 @@ impl SessionError {
     /// Returns `true` for requests the server cancelled or invalidated because
     /// the document moved on, and `false` for every failure a retry cannot fix.
     fn is_transient(&self) -> bool {
-        matches!(self, Self::RequestCancelled(_) | Self::ContentModified(_))
+        match self {
+            Self::RequestCancelled(_) | Self::ContentModified(_) => true,
+            Self::Spawn(_)
+            | Self::MissingStdin
+            | Self::MissingStdout
+            | Self::Protocol(_)
+            | Self::Superseded(_)
+            | Self::Server(_) => false,
+        }
     }
 }
 
@@ -1009,17 +1017,6 @@ enum DriverMessage {
     TransportClosed { generation: u64 },
     /// Shut the server down, stop the transport, and end the driver.
     Shutdown,
-}
-
-impl DriverMessage {
-    /// Return whether this command is worth starting a server for.
-    ///
-    /// Returns `true` for commands that need an answer from a running server,
-    /// and `false` for notifications that mean nothing to a server that has
-    /// not started, because it holds no documents or watchers yet.
-    fn starts_server(&self) -> bool {
-        matches!(self, Self::Lookup(_) | Self::SyncDocument { .. })
-    }
 }
 
 /// What preparing one lookup produced, ready to send.
@@ -2164,7 +2161,13 @@ impl SessionDriver {
                         self.fail_transport(Duration::ZERO, TRANSPORT_CLOSED_MESSAGE);
                     }
                 }
-                command => self.dispatch(command),
+                command @ (DriverMessage::Lookup(_)
+                | DriverMessage::PullDiagnostics { .. }
+                | DriverMessage::CancelCompletion
+                | DriverMessage::SyncDocument { .. }
+                | DriverMessage::CloseDocument { .. }
+                | DriverMessage::SaveDocument { .. }
+                | DriverMessage::WatchedFileChanged { .. }) => self.dispatch(command),
             }
             self.answer_readiness_waiters();
         }
@@ -2180,10 +2183,10 @@ impl SessionDriver {
             return;
         }
         // A server that is not running announces no work, so nobody waits on it.
-        let running = matches!(
-            self.lifecycle,
-            Lifecycle::Initializing { .. } | Lifecycle::Running
-        );
+        let running = match self.lifecycle {
+            Lifecycle::Initializing { .. } | Lifecycle::Running => true,
+            Lifecycle::Stopped | Lifecycle::Failed => false,
+        };
         let idle = !running || self.state.is_idle();
         let readiness = self.state.readiness();
         let now = Instant::now();
@@ -2266,16 +2269,36 @@ impl SessionDriver {
         match &mut self.lifecycle {
             Lifecycle::Running => self.execute(command, false),
             Lifecycle::Initializing { queued, .. } => queued.push(command),
-            Lifecycle::Stopped | Lifecycle::Failed => {
-                if !command.starts_server() {
-                    answer_without_server(command);
-                    return;
-                }
-                match self.start() {
-                    Ok(()) => self.dispatch(command),
-                    Err(error) => fail_command(command, error),
-                }
-            }
+            Lifecycle::Stopped | Lifecycle::Failed => self.dispatch_without_server(command),
+        }
+    }
+
+    /// Serve one client command while no server runs, starting one for commands that need it.
+    ///
+    /// Lookups and syncs need an answer from a running server. A server that has not started
+    /// holds no documents or watchers, so the other commands have nothing to act on.
+    fn dispatch_without_server(&mut self, command: DriverMessage) {
+        match command {
+            DriverMessage::Lookup(_) | DriverMessage::SyncDocument { .. } => match self.start() {
+                Ok(()) => self.dispatch(command),
+                Err(error) => fail_command(command, error),
+            },
+            DriverMessage::PullDiagnostics { reply, .. } => send_to_client(&reply, Ok(())),
+            DriverMessage::CancelCompletion
+            | DriverMessage::CloseDocument { .. }
+            | DriverMessage::SaveDocument { .. }
+            | DriverMessage::WatchedFileChanged { .. } => {}
+            // The run loop serves these itself and never dispatches them.
+            DriverMessage::AwaitReadiness { .. }
+            | DriverMessage::QueueDiagnosticRefresh
+            | DriverMessage::TakeDiagnosticRefresh { .. }
+            | DriverMessage::DiagnosticRefreshFinished
+            | DriverMessage::Inbound { .. }
+            | DriverMessage::Written { .. }
+            | DriverMessage::TransportClosed { .. }
+            | DriverMessage::Shutdown => {}
+            #[cfg(test)]
+            DriverMessage::Inspect(_) => {}
         }
     }
 
@@ -2362,9 +2385,21 @@ impl SessionDriver {
                 .pending_signature_help
                 .replace(prepared.request_id)
                 .map(|request_id| (request_id, SupersededRequestKind::SignatureHelp)),
-            _ => None,
+            LookupRequest::Definition(_)
+            | LookupRequest::References(_)
+            | LookupRequest::Hover(_)
+            | LookupRequest::Rename { .. }
+            | LookupRequest::CodeAction { .. } => None,
         };
-        let rename = matches!(request, LookupRequest::Rename { .. });
+        let rename = match request {
+            LookupRequest::Rename { .. } => true,
+            LookupRequest::Definition(_)
+            | LookupRequest::References(_)
+            | LookupRequest::Hover(_)
+            | LookupRequest::SignatureHelp { .. }
+            | LookupRequest::Completion { .. }
+            | LookupRequest::CodeAction { .. } => false,
+        };
         if rename {
             self.state.pending_apply_edit = None;
         }
@@ -2628,10 +2663,11 @@ impl SessionDriver {
         };
         for command in queued {
             // A command that broke the transport leaves the rest without a server.
-            if matches!(self.lifecycle, Lifecycle::Running) {
-                self.execute(command, true);
-            } else {
-                fail_command(command, transport_closed_error());
+            match self.lifecycle {
+                Lifecycle::Running => self.execute(command, true),
+                Lifecycle::Stopped | Lifecycle::Initializing { .. } | Lifecycle::Failed => {
+                    fail_command(command, transport_closed_error());
+                }
             }
         }
     }
@@ -2884,7 +2920,12 @@ impl SessionDriver {
 
     /// Shut a running server down within bounded windows, then stop its transport.
     fn shut_down(mut self, mailbox: &Receiver<DriverMessage>) {
-        if matches!(self.lifecycle, Lifecycle::Running) {
+        // A server that has not finished `initialize` may not be sent `shutdown` yet.
+        let handshake_done = match self.lifecycle {
+            Lifecycle::Running => true,
+            Lifecycle::Stopped | Lifecycle::Initializing { .. } | Lifecycle::Failed => false,
+        };
+        if handshake_done {
             // Ask the server to shut down cleanly first so it can flush any in-flight
             // responses and exit on its own before Ordex escalates to termination.
             let request_id = self.take_request_id();
@@ -2950,7 +2991,21 @@ impl SessionDriver {
                     }
                 }
                 DriverMessage::Shutdown => {}
-                command => fail_command(command, transport_closed_error()),
+                command @ (DriverMessage::Lookup(_)
+                | DriverMessage::PullDiagnostics { .. }
+                | DriverMessage::AwaitReadiness { .. }
+                | DriverMessage::CancelCompletion
+                | DriverMessage::QueueDiagnosticRefresh
+                | DriverMessage::TakeDiagnosticRefresh { .. }
+                | DriverMessage::DiagnosticRefreshFinished
+                | DriverMessage::SyncDocument { .. }
+                | DriverMessage::CloseDocument { .. }
+                | DriverMessage::SaveDocument { .. }
+                | DriverMessage::WatchedFileChanged { .. }) => {
+                    fail_command(command, transport_closed_error());
+                }
+                #[cfg(test)]
+                DriverMessage::Inspect(_) => {}
             }
         }
     }
@@ -2994,17 +3049,22 @@ fn fail_command(command: DriverMessage, error: SessionError) {
         DriverMessage::SyncDocument { reply, .. } => {
             send_to_client(&reply, Err(error));
         }
-        _ => {}
-    }
-}
-
-/// Answer one command that does not start a server while none is running.
-///
-/// A server that is not running holds no documents, so there is nothing to
-/// pull diagnostics for and nothing to notify.
-fn answer_without_server(command: DriverMessage) {
-    if let DriverMessage::PullDiagnostics { reply, .. } = command {
-        send_to_client(&reply, Ok(()));
+        // These replies cannot carry an error, so dropping them tells the client the
+        // session ended, which is what `SessionClient::call` reports.
+        DriverMessage::AwaitReadiness { .. } | DriverMessage::TakeDiagnosticRefresh { .. } => {}
+        DriverMessage::CancelCompletion
+        | DriverMessage::QueueDiagnosticRefresh
+        | DriverMessage::DiagnosticRefreshFinished
+        | DriverMessage::CloseDocument { .. }
+        | DriverMessage::SaveDocument { .. }
+        | DriverMessage::WatchedFileChanged { .. } => {}
+        // Transport traffic and shutdown are not client commands, so nobody waits on them.
+        DriverMessage::Inbound { .. }
+        | DriverMessage::Written { .. }
+        | DriverMessage::TransportClosed { .. }
+        | DriverMessage::Shutdown => {}
+        #[cfg(test)]
+        DriverMessage::Inspect(_) => {}
     }
 }
 
