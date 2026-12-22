@@ -22,6 +22,15 @@ const NON_DRAINING_SERVER_SOURCE: &str = concat!(
 /// Environment variable the fake server reads to pick when it stops reading.
 const WEDGE_POINT_VARIABLE: &str = "ORDEX_FAKE_LSP_WEDGE_AFTER";
 
+/// Environment variable naming the directory the fake server signals this suite through.
+const SIGNAL_DIRECTORY_VARIABLE: &str = "ORDEX_FAKE_LSP_SIGNAL_DIR";
+
+/// File the fake server creates once it holds a definition request it will not answer.
+const REQUEST_PENDING_FILE: &str = "definition-pending";
+
+/// File the fake server's helper process keeps growing for as long as it runs.
+const HELPER_HEARTBEAT_FILE: &str = "helper-heartbeat";
+
 /// Time a wedged write needs to reach the pipe and stay there.
 ///
 /// The keystroke that probes for liveness has to arrive after the document write
@@ -95,6 +104,10 @@ fn spawn_editor_against_non_draining_server(
             env: vec![
                 ("PATH".to_string(), search_path),
                 (WEDGE_POINT_VARIABLE.to_string(), wedge_point.to_string()),
+                (
+                    SIGNAL_DIRECTORY_VARIABLE.to_string(),
+                    tools.path().display().to_string(),
+                ),
             ],
             ..Default::default()
         },
@@ -208,6 +221,61 @@ fn test_editor_stays_responsive_after_saving_against_a_wedged_server() {
     assert_editor_answers_keys(&mut session);
 }
 
+/// The editor must answer keys while a lookup waits on a server that never replies.
+///
+/// The server keeps reading but answers nothing after the handshake. An editor
+/// that waits for the definition response on its own thread, or behind a lock
+/// that thread needs, stops reacting to keys until the server answers.
+#[test]
+fn test_editor_answers_keys_while_a_lookup_is_pending() {
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session =
+        spawn_editor_against_non_draining_server(&tools, &project, "unanswered_definition");
+
+    session
+        .wait_until(Duration::from_secs(10), |snapshot| {
+            snapshot.status_line_contains("NORMAL ")
+        })
+        .expect("opening frame must be painted");
+
+    // "Resolving definition..." is a one-frame flash, so the server reports
+    // the pending request itself. Waiting through `wait_until` keeps reading
+    // the screen, so the editor never blocks on a full terminal.
+    session.send_text("gd").expect("request definition");
+    let pending_marker = tools.path().join(REQUEST_PENDING_FILE);
+    session
+        .wait_until(Duration::from_secs(10), |_| pending_marker.exists())
+        .expect("the definition request must reach the server");
+    assert_editor_answers_keys(&mut session);
+}
+
+/// A lookup pending when the server exits must fail instead of waiting forever.
+///
+/// The server exits as soon as it reads the definition request, without
+/// answering it. A client that only learns about failures from responses
+/// never reports one.
+#[test]
+fn test_pending_lookup_fails_once_the_language_server_exits() {
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session =
+        spawn_editor_against_non_draining_server(&tools, &project, "exit_on_definition");
+
+    session
+        .wait_until(Duration::from_secs(10), |snapshot| {
+            snapshot.status_line_contains("NORMAL ")
+        })
+        .expect("opening frame must be painted");
+
+    session.send_text("gd").expect("request definition");
+    session
+        .wait_until(Duration::from_secs(15), |snapshot| {
+            snapshot.message_line_contains("language server transport closed")
+        })
+        .expect("the closed transport must fail the pending lookup");
+}
+
 /// Quitting must not wait on a language server that stopped answering.
 ///
 /// The `shutdown` request is the last thing Ordex asks a server for, and a
@@ -244,4 +312,98 @@ fn test_editor_exits_while_the_language_server_is_wedged() {
     session
         .wait_for_exit(Duration::from_secs(15))
         .expect("editor must exit while the server is wedged");
+}
+
+/// Quit without saving, and wait for the editor process to end.
+///
+/// The bound leaves room for the shutdown windows a silent server is given.
+fn quit_and_wait_for_exit(session: &mut PtySession) {
+    session.send_text(":q!").expect("type the quit command");
+    session
+        .wait_until(Duration::from_secs(10), |snapshot| snapshot.contains(":q!"))
+        .expect("the quit command must be typed");
+    session.send_enter().expect("run the quit command");
+    session
+        .wait_for_exit(Duration::from_secs(15))
+        .expect("editor must exit although another process holds the server's pipes");
+}
+
+/// Open the editor against a server whose helper process holds its pipes.
+fn spawn_editor_with_running_helper(
+    tools: &TempTree,
+    project: &TempTree,
+    wedge_point: &str,
+) -> PtySession {
+    let mut session = spawn_editor_against_non_draining_server(tools, project, wedge_point);
+    let heartbeat = tools.path().join(HELPER_HEARTBEAT_FILE);
+    session
+        .wait_until(Duration::from_secs(10), |snapshot| {
+            snapshot.status_line_contains("NORMAL ") && heartbeat_length(&heartbeat) > 0
+        })
+        .expect("the editor must open and the helper must run");
+    session
+}
+
+/// Return how many beats the helper process has written to `heartbeat` so far.
+fn heartbeat_length(heartbeat: &Path) -> u64 {
+    std::fs::metadata(heartbeat).map_or(0, |metadata| metadata.len())
+}
+
+/// Quitting must not wait for a process that inherited the server's pipes.
+///
+/// The helper leaves the server's process group, so killing the server and its
+/// group leaves both pipes open. An editor that waits for them to close never exits.
+#[test]
+fn test_editor_exits_while_a_helper_process_holds_the_server_pipes() {
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session = spawn_editor_with_running_helper(&tools, &project, "helper_outside_group");
+
+    quit_and_wait_for_exit(&mut session);
+}
+
+/// Quitting must also end the processes a wedged server started in its group.
+///
+/// An editor that kills only the server process leaves its helper running.
+#[test]
+fn test_quitting_kills_the_helper_processes_of_a_wedged_server() {
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session = spawn_editor_with_running_helper(&tools, &project, "helper_in_group");
+
+    quit_and_wait_for_exit(&mut session);
+
+    let heartbeat = tools.path().join(HELPER_HEARTBEAT_FILE);
+    let length_at_exit = heartbeat_length(&heartbeat);
+    // A surviving helper beats many times during this pause.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        heartbeat_length(&heartbeat),
+        length_at_exit,
+        "the helper must not outlive the editor"
+    );
+}
+
+/// Lookups must keep getting answers after a server crashed and left a helper behind.
+///
+/// The helper keeps the crashed server's stdout open. A session that waits for
+/// it to close before it reports the crash answers no later lookup.
+#[test]
+fn test_lookups_are_answered_after_a_crash_leaves_a_helper_running() {
+    let tools = TempTree::with_prefix("ordex_liveness_bin").expect("create tool tree");
+    let project = TempTree::with_prefix("ordex_liveness_project").expect("create project");
+    let mut session =
+        spawn_editor_with_running_helper(&tools, &project, "exit_on_definition_with_helper");
+
+    // The open stdout hides the crash until a later request fails to reach the
+    // server, so the lookup is repeated until one reports it.
+    let reported = (0..10).any(|_| {
+        session.send_text("gd").expect("request definition");
+        session
+            .wait_until(Duration::from_secs(1), |snapshot| {
+                snapshot.message_line_contains("language server transport closed")
+            })
+            .is_ok()
+    });
+    assert!(reported, "a lookup must report the crashed server");
 }

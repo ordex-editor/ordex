@@ -340,7 +340,8 @@ impl Terminal {
         let source = InputSource::new();
         #[allow(
             clippy::disallowed_methods,
-            reason = "this is the idle wait itself, and only the first byte uses it"
+            reason = "the editor thread's idle wait for the next key, when it has no frame to \
+                      paint; only the first byte waits, and the rest of a sequence is bounded"
         )]
         let first = source.wait_for_byte()?;
         Self::decode_input_event_from_first_byte(first, &source.bounded())

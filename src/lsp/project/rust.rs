@@ -5,6 +5,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[allow(
+    clippy::disallowed_types,
+    reason = "only the editor thread uses the workspace cache, and each use is one lookup or \
+              insert, released before Cargo runs"
+)]
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -21,6 +26,11 @@ struct RememberedWorkspace {
 /// Every navigation, completion, and document sync resolves the edited file's
 /// project again, so spawning Cargo each time would cost far more than the
 /// request it precedes.
+#[allow(
+    clippy::disallowed_types,
+    reason = "a static needs a Sync type although only the editor thread uses this cache; each \
+              use is one lookup or insert, released before Cargo runs"
+)]
 fn remembered_workspaces() -> &'static Mutex<HashMap<PathBuf, RememberedWorkspace>> {
     static WORKSPACES: OnceLock<Mutex<HashMap<PathBuf, RememberedWorkspace>>> = OnceLock::new();
     WORKSPACES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -118,7 +128,8 @@ fn resolve_cargo_workspace(
 /// does not return promptly stops the editor until it does.
 #[allow(
     clippy::disallowed_methods,
-    reason = "known unbounded wait on the editor thread, tracked as its own change"
+    reason = "a known gap: this waits for Cargo on the editor thread with no time limit, until \
+              workspace detection moves to a worker thread"
 )]
 fn query_cargo_workspace(
     root_dir: &Path,

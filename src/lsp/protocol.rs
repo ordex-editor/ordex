@@ -519,6 +519,21 @@ pub(crate) fn server_request_response(id: u64, result: JsonValue) -> JsonValue {
     }
 }
 
+/// JSON-RPC error code for a request whose parameters the receiver cannot use.
+const INVALID_PARAMS_ERROR_CODE: i32 = -32602;
+
+/// Build the error response for a server-initiated request whose parameters Ordex cannot decode.
+pub(crate) fn invalid_params_response(id: u64, message: &str) -> JsonValue {
+    object! {
+        jsonrpc: "2.0",
+        id: id,
+        error: object! {
+            code: INVALID_PARAMS_ERROR_CODE,
+            message: message,
+        },
+    }
+}
+
 /// Build one best-effort result for an incoming server request.
 pub(crate) fn server_request_result(
     method: &str,

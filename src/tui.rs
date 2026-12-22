@@ -5,7 +5,7 @@
 
 use std::io::{self, Write, stdout};
 use std::panic;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use termion::raw::{IntoRawMode, RawTerminal};
 use termion::screen::{AlternateScreen, IntoAlternateScreen};
 
@@ -22,7 +22,10 @@ const DISABLE_BRACKETED_PASTE: &str = "\u{1b}[?2004l";
 const RESET_CURSOR_COLOR: &str = "\u{1b}]112\u{7}";
 const SAVE_WINDOW_TITLE: &str = "\u{1b}[22;2t";
 const RESTORE_WINDOW_TITLE: &str = "\u{1b}[23;2t";
-static WINDOW_TITLE_RESTORE_ARMED: OnceLock<Mutex<bool>> = OnceLock::new();
+/// Whether the terminal saved its title, read by the panic hook on whichever thread panics.
+///
+/// The flag guards no other data, so relaxed ordering is enough.
+static WINDOW_TITLE_RESTORE_ARMED: AtomicBool = AtomicBool::new(false);
 
 mod input;
 mod output;
@@ -34,20 +37,6 @@ mod unsafe_io;
 pub(crate) struct Terminal {
     stdout: AlternateScreen<RawTerminal<io::Stdout>>,
     restore_window_title_on_exit: bool,
-}
-
-/// Return the shared title-restore flag used by drop and panic cleanup.
-fn window_title_restore_slot() -> &'static Mutex<bool> {
-    WINDOW_TITLE_RESTORE_ARMED.get_or_init(|| Mutex::new(false))
-}
-
-/// Acquire one mutex guard even when prior panic poisoning occurred.
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        // The title cache stores best-effort terminal metadata only.
-        Err(poisoned) => poisoned.into_inner(),
-    }
 }
 
 /// Ask the terminal to save the current window title for later restoration.
@@ -79,10 +68,7 @@ fn restore_window_title_if_armed(writer: &mut impl Write, restore_armed: bool) {
 /// Restore the terminal to a sane state during panic cleanup.
 fn restore_terminal() {
     let mut stdout = stdout();
-    let restore_armed = {
-        let guard = lock_unpoisoned(window_title_restore_slot());
-        *guard
-    };
+    let restore_armed = WINDOW_TITLE_RESTORE_ARMED.load(Ordering::Relaxed);
     // End any synchronized update frame before leaving the alternate screen so
     // supporting terminals present the final repaint immediately.
     let _ = write!(
@@ -116,10 +102,7 @@ impl Terminal {
         let mut stdout = stdout().into_raw_mode()?.into_alternate_screen()?;
         write!(stdout, "{ENABLE_BRACKETED_PASTE}")?;
         let restore_window_title_on_exit = arm_window_title_restore(&mut stdout);
-        {
-            let mut slot = lock_unpoisoned(window_title_restore_slot());
-            *slot = restore_window_title_on_exit;
-        }
+        WINDOW_TITLE_RESTORE_ARMED.store(restore_window_title_on_exit, Ordering::Relaxed);
         stdout.flush()?;
         Ok(Self {
             stdout,
