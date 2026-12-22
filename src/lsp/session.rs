@@ -2876,48 +2876,65 @@ impl SessionDriver {
         }
     }
 
-    /// Reply to one server-initiated request with a best-effort success payload.
+    /// Apply one server-initiated request and send Ordex's response to it.
     fn reply_to_server_request(&mut self, id: u64, method: &str, params: Option<&json::JsonValue>) {
-        // A request Ordex cannot decode gets no reply, the same as a request
-        // that never arrived.
-        match method {
-            "workspace/applyEdit" => {
-                let edit = match parse_apply_edit_request(params) {
-                    Ok(edit) => edit,
-                    Err(_) => return,
-                };
+        let response = self.answer_server_request(id, method, params);
+        // A failed reply already stopped the transport, which the driver loop checks.
+        let _ = self.send_payload(&response);
+    }
+
+    /// Apply one server-initiated request and build the response JSON-RPC requires for it.
+    ///
+    /// The server may wait for that response, so parameters Ordex cannot decode get an
+    /// invalid-params error instead of no answer, and the failure goes to the LSP trace.
+    fn answer_server_request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Option<&json::JsonValue>,
+    ) -> json::JsonValue {
+        let applied = match method {
+            "workspace/applyEdit" => parse_apply_edit_request(params).map(|edit| {
                 self.state.pending_apply_edit = Some(edit);
-            }
+            }),
             "client/registerCapability" => {
-                let registrations = match parse_watched_files_registrations(params) {
-                    Ok(registrations) => registrations,
-                    Err(_) => return,
-                };
-                for registration in registrations {
-                    self.state
-                        .watched_file_registrations
-                        .insert(registration.id, registration.watchers);
-                }
+                parse_watched_files_registrations(params).map(|registrations| {
+                    for registration in registrations {
+                        self.state
+                            .watched_file_registrations
+                            .insert(registration.id, registration.watchers);
+                    }
+                })
             }
             "client/unregisterCapability" => {
-                let ids = match parse_watched_files_unregistrations(params) {
-                    Ok(ids) => ids,
-                    Err(_) => return,
-                };
-                for id in ids {
-                    self.state.watched_file_registrations.remove(&id);
-                }
+                parse_watched_files_unregistrations(params).map(|ids| {
+                    for id in ids {
+                        self.state.watched_file_registrations.remove(&id);
+                    }
+                })
             }
-            _ => {}
+            _ => Ok(()),
+        };
+        match applied {
+            Ok(()) => {
+                let result = server_request_result(
+                    method,
+                    params,
+                    &self.configuration,
+                    self.server.display_name,
+                );
+                server_request_response(id, result)
+            }
+            Err(error) => {
+                append_lsp_trace_line(
+                    self.server.display_name,
+                    &self.workspace_root,
+                    "IN",
+                    format_args!("cannot decode the {method} request: {error}"),
+                );
+                super::protocol::invalid_params_response(id, &error.to_string())
+            }
         }
-        let result = server_request_result(
-            method,
-            params,
-            &self.configuration,
-            self.server.display_name,
-        );
-        // A failed reply already stopped the transport, which the driver loop checks.
-        let _ = self.send_payload(&server_request_response(id, result));
     }
 
     /// Apply one server notification and forward any event it carries.
@@ -3409,6 +3426,45 @@ mod tests {
             "the answer must not claim a busy server is idle"
         );
         assert!(driver.readiness_waiters.is_empty());
+    }
+
+    /// A server request with parameters Ordex cannot decode still gets a response.
+    ///
+    /// JSON-RPC requires one, and a server may wait for it, so the response is an
+    /// invalid-params error for the same id, and the request changes no session state.
+    #[test]
+    fn test_undecodable_server_request_gets_an_invalid_params_error() {
+        let mut driver = idle_driver(test_workspace());
+
+        let response = driver.answer_server_request(7, "workspace/applyEdit", None);
+
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["error"]["code"], -32602);
+        assert!(response["result"].is_null());
+        assert!(driver.state.pending_apply_edit.is_none());
+    }
+
+    /// A server request Ordex can decode gets its result and updates the session.
+    #[test]
+    fn test_decodable_server_request_gets_its_result() {
+        let mut driver = idle_driver(test_workspace());
+        let params = json::parse(
+            r#"{"registrations":[{"id":"watch-all","method":"workspace/didChangeWatchedFiles",
+                "registerOptions":{"watchers":[{"globPattern":"**/*"}]}}]}"#,
+        )
+        .expect("parse params");
+
+        let response = driver.answer_server_request(8, "client/registerCapability", Some(&params));
+
+        assert_eq!(response["id"], 8);
+        assert!(response.has_key("result"));
+        assert!(!response.has_key("error"));
+        assert!(
+            driver
+                .state
+                .watched_file_registrations
+                .contains_key("watch-all")
+        );
     }
 
     /// Confirm stale sync work cannot move the tracked document version backward.
