@@ -4447,6 +4447,35 @@ mod tests {
         );
     }
 
+    /// A shutdown window must end on time even when the mailbox is never empty.
+    ///
+    /// A driver that checks the window only once no message is left would drain
+    /// every message queued here, and never return under constant traffic.
+    #[test]
+    fn test_shutdown_window_ends_while_messages_are_queued() {
+        const QUEUED_MESSAGES: usize = 1000;
+        let lock = lock_process_environment();
+        let tree = temp_workspace();
+        write_non_reading_rust_analyzer(&tree);
+        let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
+        let mut driver = idle_driver(tree_workspace(&tree));
+        driver.start().expect("start the server");
+        let (sender, mailbox) = mpsc::channel();
+        for _ in 0..QUEUED_MESSAGES {
+            sender
+                .send(DriverMessage::Shutdown)
+                .expect("queue one message");
+        }
+
+        driver.serve_transport_until(&mailbox, Duration::ZERO, |_| false);
+
+        assert_eq!(
+            mailbox.try_iter().count(),
+            QUEUED_MESSAGES,
+            "a window that has passed must not serve any more messages"
+        );
+    }
+
     /// Concurrent trace writers each produce whole lines; a writer that emits one
     /// line through several `write` calls mixes fields from different threads.
     #[test]
