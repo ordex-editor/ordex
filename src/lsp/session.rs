@@ -633,10 +633,13 @@ impl SessionState {
                 trigger_text,
                 is_retrigger,
             } => {
-                let Some(provider) = self.signature_help_provider.as_ref() else {
-                    return Err(SessionError::Server(
-                        "language server does not support signature help".to_string(),
-                    ));
+                let provider = match self.signature_help_provider.as_ref() {
+                    Some(provider) => provider,
+                    None => {
+                        return Err(SessionError::Server(
+                            "language server does not support signature help".to_string(),
+                        ));
+                    }
                 };
                 let trigger_text = trigger_text
                     .as_deref()
@@ -653,10 +656,13 @@ impl SessionState {
                 position,
                 trigger_text,
             } => {
-                let Some(provider) = self.completion_provider.as_ref() else {
-                    return Err(SessionError::Server(
-                        "language server does not support completions".to_string(),
-                    ));
+                let provider = match self.completion_provider.as_ref() {
+                    Some(provider) => provider,
+                    None => {
+                        return Err(SessionError::Server(
+                            "language server does not support completions".to_string(),
+                        ));
+                    }
                 };
                 let trigger_text = trigger_text
                     .as_deref()
@@ -1401,18 +1407,20 @@ impl SessionClient {
         let (reply, answer) = mpsc::sync_channel(1);
         self.send(command(reply))?;
         // A dropped reply means the driver ended, which no retry can outlast.
-        let Some(window) = window else {
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "a worker's reply wait; the driver answers every command or drops its reply"
-            )]
-            let received = answer.recv();
-            return received.map(Some).map_err(|_| transport_closed_error());
-        };
-        match answer.recv_timeout(window) {
-            Ok(received) => Ok(Some(received)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(transport_closed_error()),
+        match window {
+            None => {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a worker's reply wait; the driver answers every command or drops its reply"
+                )]
+                let received = answer.recv();
+                received.map(Some).map_err(|_| transport_closed_error())
+            }
+            Some(window) => match answer.recv_timeout(window) {
+                Ok(received) => Ok(Some(received)),
+                Err(RecvTimeoutError::Timeout) => Ok(None),
+                Err(RecvTimeoutError::Disconnected) => Err(transport_closed_error()),
+            },
         }
     }
 
@@ -1870,13 +1878,14 @@ impl SessionClient {
                 |reply| DriverMessage::AwaitReadiness { deadline, reply },
                 Some(remaining),
             )?;
-            let Some(grace_end) = answer
+            let grace_end = match answer
                 .filter(Readiness::is_idle)
                 .and_then(|readiness| readiness.pending_grace_end())
-            else {
+            {
+                Some(grace_end) => grace_end,
                 // Either the server is idle with no grace window left, or the
                 // window passed while it was still busy.
-                return Ok(());
+                None => return Ok(()),
             };
             thread::sleep(
                 grace_end
@@ -1907,10 +1916,11 @@ impl SessionClient {
         attempts: &mut LookupAttempts<'_>,
         synced_for_lookup: bool,
     ) -> Result<bool, SessionError> {
-        let Some(latest) = attempts.latest_reply else {
+        let latest = match attempts.latest_reply {
+            Some(latest) => latest,
             // Every answered request sets `latest_reply`, so without one no empty answer
             // exists to retry.
-            return Ok(false);
+            None => return Ok(false),
         };
         let readiness = latest.readiness;
         if readiness.retry_budget_exhausted(attempts.deadline) {
@@ -1953,8 +1963,11 @@ impl SessionClient {
         &self,
         attempts: &mut LookupAttempts<'_>,
     ) -> Result<bool, SessionError> {
-        let Some(latest) = attempts.latest_reply else {
-            return Ok(false);
+        let latest = match attempts.latest_reply {
+            Some(latest) => latest,
+            // Every answered request sets `latest_reply`, so without one no answer exists
+            // to retry.
+            None => return Ok(false),
         };
         if latest.readiness.retry_budget_exhausted(attempts.deadline) {
             return Ok(false);
@@ -2002,8 +2015,11 @@ impl SessionClient {
         &self,
         attempts: &mut LookupAttempts<'_>,
     ) -> Result<bool, SessionError> {
-        let Some(latest) = attempts.latest_reply else {
-            return Ok(false);
+        let latest = match attempts.latest_reply {
+            Some(latest) => latest,
+            // Every answered request sets `latest_reply`, so without one no answer exists
+            // to retry.
+            None => return Ok(false),
         };
         if latest.readiness.retry_budget_exhausted(attempts.deadline) {
             return Ok(false);
@@ -2034,10 +2050,10 @@ impl SessionClient {
         // the loop is bounded to avoid spinning if a server keeps requeueing
         // refresh work faster than diagnostics can settle.
         for _ in 0..Self::MAX_DIAGNOSTIC_REFRESH_PASSES {
-            let Some(documents) =
-                self.ask(|reply| DriverMessage::TakeDiagnosticRefresh { reply })?
-            else {
-                break;
+            let refresh = self.ask(|reply| DriverMessage::TakeDiagnosticRefresh { reply })?;
+            let documents = match refresh {
+                Some(documents) => documents,
+                None => break,
             };
             for document in documents {
                 self.request_document_diagnostics(&document.file_path, document.version)?;
@@ -2123,9 +2139,12 @@ impl SessionDriver {
                 clippy::disallowed_methods,
                 reason = "the driver's idle wait; every other thread only sends to it"
             )]
-            let Ok(message) = mailbox.recv() else {
-                self.shut_down(&mailbox);
-                return;
+            let message = match mailbox.recv() {
+                Ok(message) => message,
+                Err(_) => {
+                    self.shut_down(&mailbox);
+                    return;
+                }
             };
             match message {
                 DriverMessage::Shutdown => {
@@ -2483,11 +2502,14 @@ impl SessionDriver {
                     .flatten();
                 (provider.identifier.clone(), previous_result_id)
             });
-        let Some((identifier, previous_result_id)) = request else {
-            // A server without pull support pushes its diagnostics, and a closed document
-            // has none, so the pull succeeds with nothing to request.
-            send_to_client(&reply, Ok(()));
-            return;
+        let (identifier, previous_result_id) = match request {
+            Some(request) => request,
+            None => {
+                // A server without pull support pushes its diagnostics, and a closed
+                // document has none, so the pull succeeds with nothing to request.
+                send_to_client(&reply, Ok(()));
+                return;
+            }
         };
         let request_id = self.take_request_id();
         let payload = document_diagnostic_request(
@@ -2656,10 +2678,9 @@ impl SessionDriver {
             completion: self.state.completion_provider.clone(),
             signature_help: self.state.signature_help_provider.clone(),
         }));
-        let Lifecycle::Initializing { queued, .. } =
-            std::mem::replace(&mut self.lifecycle, Lifecycle::Running)
-        else {
-            return;
+        let queued = match std::mem::replace(&mut self.lifecycle, Lifecycle::Running) {
+            Lifecycle::Initializing { queued, .. } => queued,
+            Lifecycle::Stopped | Lifecycle::Running | Lifecycle::Failed => return,
         };
         for command in queued {
             // A command that broke the transport leaves the rest without a server.
@@ -2697,8 +2718,9 @@ impl SessionDriver {
         );
         let mut framed = Vec::new();
         write_message(&mut framed, payload).expect("framing into memory cannot fail");
-        let Some(transport) = self.transport.as_mut() else {
-            return Err(transport_closed_error());
+        let transport = match self.transport.as_mut() {
+            Some(transport) => transport,
+            None => return Err(transport_closed_error()),
         };
         match transport.outbound.push(framed) {
             Ok(()) => Ok(()),
@@ -2780,8 +2802,9 @@ impl SessionDriver {
 
     /// Send `didSave` for one already-synchronized document when the server wants it.
     fn save_document(&mut self, file_path: &Path, text: &Rope) -> Result<(), SessionError> {
-        let Some(save_options) = self.state.text_document_sync.save else {
-            return Ok(());
+        let save_options = match self.state.text_document_sync.save {
+            Some(save_options) => save_options,
+            None => return Ok(()),
         };
         if !self.state.documents.contains_key(file_path) {
             return Ok(());
@@ -2825,8 +2848,9 @@ impl SessionDriver {
                     return;
                 }
                 // A superseded request was already answered and needs nothing more.
-                let Some(pending) = self.pending_requests.remove(&id) else {
-                    return;
+                let pending = match self.pending_requests.remove(&id) {
+                    Some(pending) => pending,
+                    None => return,
                 };
                 self.state.startup_ready = true;
                 let response = match error {
@@ -2858,14 +2882,16 @@ impl SessionDriver {
         // that never arrived.
         match method {
             "workspace/applyEdit" => {
-                let Ok(edit) = parse_apply_edit_request(params) else {
-                    return;
+                let edit = match parse_apply_edit_request(params) {
+                    Ok(edit) => edit,
+                    Err(_) => return,
                 };
                 self.state.pending_apply_edit = Some(edit);
             }
             "client/registerCapability" => {
-                let Ok(registrations) = parse_watched_files_registrations(params) else {
-                    return;
+                let registrations = match parse_watched_files_registrations(params) {
+                    Ok(registrations) => registrations,
+                    Err(_) => return,
                 };
                 for registration in registrations {
                     self.state
@@ -2874,8 +2900,9 @@ impl SessionDriver {
                 }
             }
             "client/unregisterCapability" => {
-                let Ok(ids) = parse_watched_files_unregistrations(params) else {
-                    return;
+                let ids = match parse_watched_files_unregistrations(params) {
+                    Ok(ids) => ids,
+                    Err(_) => return,
                 };
                 for id in ids {
                     self.state.watched_file_registrations.remove(&id);
@@ -2968,8 +2995,9 @@ impl SessionDriver {
         let deadline = Instant::now() + window;
         while self.transport.is_some() && !finished(self) {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let Ok(message) = mailbox.recv_timeout(remaining) else {
-                return;
+            let message = match mailbox.recv_timeout(remaining) {
+                Ok(message) => message,
+                Err(_) => return,
             };
             match message {
                 DriverMessage::Inbound {
@@ -3140,8 +3168,9 @@ fn spawn_writer_thread(
                 clippy::disallowed_methods,
                 reason = "the writer's idle wait; it ends when the driver closes the payload channel"
             )]
-            let Ok(framed) = payloads.recv() else {
-                return;
+            let framed = match payloads.recv() {
+                Ok(framed) => framed,
+                Err(_) => return,
             };
             if let Err(error) = stdin.write_all(&framed).and_then(|()| stdin.flush()) {
                 context.trace("OUT", format_args!("transport closed: {error}"));

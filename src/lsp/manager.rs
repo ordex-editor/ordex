@@ -557,8 +557,9 @@ impl LspManager {
         for capabilities in
             self.existing_routed_capabilities_for_path(file_path, LspRouteKind::Completion)
         {
-            let Some(trigger_text) = capabilities.matching_completion_trigger(recent_text) else {
-                continue;
+            let trigger_text = match capabilities.matching_completion_trigger(recent_text) {
+                Some(trigger_text) => trigger_text,
+                None => continue,
             };
             let trigger_chars = trigger_text.chars().count();
             if trigger_chars > best_match_chars {
@@ -592,9 +593,9 @@ impl LspManager {
         for capabilities in
             self.existing_routed_capabilities_for_path(file_path, LspRouteKind::SignatureHelp)
         {
-            let Some(trigger_text) = capabilities.matching_signature_help_trigger(recent_text)
-            else {
-                continue;
+            let trigger_text = match capabilities.matching_signature_help_trigger(recent_text) {
+                Some(trigger_text) => trigger_text,
+                None => continue,
             };
             let trigger_chars = trigger_text.chars().count();
             if trigger_chars > best_match_chars {
