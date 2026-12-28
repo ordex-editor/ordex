@@ -2971,7 +2971,9 @@ impl EditorState {
     }
 
     /// Return the current diagnostics snapshot for the active buffer, if any.
-    fn active_file_diagnostics(&self) -> Option<&LspFileDiagnostics> {
+    ///
+    /// Each call resolves the file's path on disk, so look the snapshot up once and pass it on.
+    pub(crate) fn active_file_diagnostics(&self) -> Option<&LspFileDiagnostics> {
         let file_path = normalize_lookup_path(&self.file_path)?;
         let diagnostics = self.lsp_diagnostics.get(&file_path)?;
         match diagnostics.version {
@@ -2983,21 +2985,6 @@ impl EditorState {
             }
             _ => None,
         }
-    }
-
-    /// Return the strongest diagnostic starting on `line`, if any.
-    pub(crate) fn line_diagnostic_severity(&self, line: usize) -> Option<LspDiagnosticSeverity> {
-        self.active_file_diagnostics()?.line_severity(line)
-    }
-
-    /// Return the strongest diagnostic covering `line` and `character`, if any.
-    pub(crate) fn diagnostic_severity_at_position(
-        &self,
-        line: usize,
-        character: usize,
-    ) -> Option<LspDiagnosticSeverity> {
-        self.active_file_diagnostics()?
-            .severity_at_position(line, character)
     }
 
     /// Return the strongest active-buffer diagnostic covering the cursor, if any.
@@ -6452,6 +6439,11 @@ pub(crate) mod tests {
             // avoid starving producers before the next drain iteration.
             thread::yield_now();
         }
+    }
+
+    /// Return the strongest severity of the active diagnostics that start on `line`.
+    fn line_severity(editor: &EditorState, line: usize) -> Option<LspDiagnosticSeverity> {
+        editor.active_file_diagnostics()?.line_severity(line)
     }
 
     /// Apply ordered diagnostics to the active test buffer at `path`.
@@ -15601,13 +15593,13 @@ fn nested() {
         );
 
         assert_eq!(
-            editor.line_diagnostic_severity(0),
+            line_severity(&editor, 0),
             Some(LspDiagnosticSeverity::Error)
         );
 
         editor.insert_buffer_text(5, "!");
 
-        assert_eq!(editor.line_diagnostic_severity(0), None);
+        assert_eq!(line_severity(&editor, 0), None);
         assert_eq!(editor.cursor_diagnostic(), None);
     }
 
@@ -15638,7 +15630,7 @@ fn nested() {
         ));
         editor.insert_buffer_text(5, "!");
 
-        assert_eq!(editor.line_diagnostic_severity(0), None);
+        assert_eq!(line_severity(&editor, 0), None);
         assert!(
             editor.apply_document_sync_outcome(DocumentSyncOutcome::Synced {
                 buffer_id: editor.active_buffer_id,
@@ -15646,7 +15638,7 @@ fn nested() {
             })
         );
         assert_eq!(
-            editor.line_diagnostic_severity(0),
+            line_severity(&editor, 0),
             Some(LspDiagnosticSeverity::Error)
         );
     }

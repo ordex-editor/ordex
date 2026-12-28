@@ -11,6 +11,7 @@ use crate::display_columns;
 use crate::editor_state::{
     DiagnosticCounts, EditorState, SequenceDiscoveryPopup, StatusMessageKind,
 };
+use crate::lsp::LspFileDiagnostics;
 use crate::mode;
 use crate::soft_wrap;
 use crate::themes::ThemeStyle;
@@ -704,22 +705,26 @@ struct ScreenRowGutter {
 /// Format the gutter segments for one screen row.
 fn format_screen_row_gutter(
     editor: &EditorState,
+    diagnostics: Option<&LspFileDiagnostics>,
     row: &ScreenRow,
     gutter_digits: usize,
 ) -> ScreenRowGutter {
     match row.line_idx {
-        Some(line_idx) if row.row_offset == 0 => ScreenRowGutter {
-            marker: editor
-                .line_diagnostic_severity(line_idx)
-                .map(|_| DIAGNOSTIC_GUTTER_DOT)
-                .unwrap_or(' '),
-            marker_severity: editor.line_diagnostic_severity(line_idx),
-            number_text: format!(
-                "{:>width$} ",
-                editor.display_line_number(line_idx),
-                width = gutter_digits
-            ),
-        },
+        Some(line_idx) if row.row_offset == 0 => {
+            let marker_severity =
+                diagnostics.and_then(|diagnostics| diagnostics.line_severity(line_idx));
+            ScreenRowGutter {
+                marker: marker_severity
+                    .map(|_| DIAGNOSTIC_GUTTER_DOT)
+                    .unwrap_or(' '),
+                marker_severity,
+                number_text: format!(
+                    "{:>width$} ",
+                    editor.display_line_number(line_idx),
+                    width = gutter_digits
+                ),
+            }
+        }
         Some(_) => ScreenRowGutter {
             marker: ' ',
             marker_severity: None,
@@ -763,14 +768,15 @@ fn row_background_style(editor: &EditorState, row: &ScreenRow) -> ThemeStyle {
 fn render_screen_row(
     batch: &mut tui::TerminalBatch,
     editor: &EditorState,
+    diagnostics: Option<&LspFileDiagnostics>,
     layout: RenderLayout,
     screen_row: &ScreenRow,
     y: u16,
 ) {
     let theme = editor.theme();
     let color_capability = editor.color_capability();
-    let gutter = format_screen_row_gutter(editor, screen_row, layout.gutter_digits);
-    let content = render_row_content(editor, screen_row, layout.content_width);
+    let gutter = format_screen_row_gutter(editor, diagnostics, screen_row, layout.gutter_digits);
+    let content = render_row_content(editor, diagnostics, screen_row, layout.content_width);
     let number_style = screen_row
         .line_idx
         .map(|line_idx| theme.gutter_style(line_idx == editor.cursor_line()))
@@ -869,6 +875,7 @@ fn overflow_zone_start_offset(
 /// Apply selection highlighting to visible characters inside the active selection.
 fn render_row_content<'a>(
     editor: &EditorState,
+    diagnostics: Option<&LspFileDiagnostics>,
     row: &'a ScreenRow,
     content_width: usize,
 ) -> Cow<'a, str> {
@@ -886,7 +893,9 @@ fn render_row_content<'a>(
         && !editor.line_has_visible_match(line_idx)
         && !editor.line_has_visible_search_match(line_idx)
         && !editor.line_has_visible_substitute_preview_match(line_idx)
-        && editor.line_diagnostic_severity(line_idx).is_none()
+        && diagnostics
+            .and_then(|diagnostics| diagnostics.line_severity(line_idx))
+            .is_none()
     {
         return render_plain_row_content(editor, &row.content, current_line);
     }
@@ -911,7 +920,8 @@ fn render_row_content<'a>(
         let char_idx = line_start + column;
         let selected = editor.selection_contains_cell(line_idx, column);
         let match_role = editor.visible_match_role(char_idx);
-        let diagnostic_severity = editor.diagnostic_severity_at_position(line_idx, column);
+        let diagnostic_severity =
+            diagnostics.and_then(|diagnostics| diagnostics.severity_at_position(line_idx, column));
         let long_line_overflow =
             long_line_column.is_some_and(|limit| display_column.saturating_add(1) > limit);
         while span_idx < syntax_spans.len() && syntax_spans[span_idx].end_col <= column {
@@ -1258,6 +1268,7 @@ fn render_cursor_transition_rows(
     previous_cursor_line: usize,
 ) {
     let screen_rows = build_screen_rows(editor, content_height, layout.content_width);
+    let diagnostics = editor.active_file_diagnostics();
     for (row_index, screen_row) in screen_rows.iter().enumerate() {
         let Some(line_idx) = screen_row.line_idx else {
             continue;
@@ -1270,7 +1281,7 @@ fn render_cursor_transition_rows(
         // new logical cursor lines are repainted in place without redrawing the
         // rest of the viewport.
         let y = CONTENT_START_ROW + row_index as u16;
-        render_screen_row(batch, editor, layout, screen_row, y);
+        render_screen_row(batch, editor, diagnostics, layout, screen_row, y);
     }
 }
 
@@ -1597,9 +1608,10 @@ fn compose_editor_frame(
     // Screen rows are built first so rendering can share the same wrapped-row
     // traversal for content, gutter numbering, and EOF markers.
     let screen_rows = build_screen_rows(editor, content_height, layout.content_width);
+    let diagnostics = editor.active_file_diagnostics();
     for (row, screen_row) in screen_rows.iter().enumerate() {
         let y = CONTENT_START_ROW + row as u16;
-        render_screen_row(&mut batch, editor, layout, screen_row, y);
+        render_screen_row(&mut batch, editor, diagnostics, layout, screen_row, y);
     }
 
     render_top_right_overlays(&mut batch, editor, size, layout);
@@ -4397,7 +4409,7 @@ mod tests {
     use crate::command_completion::{CommandCompletionPopup, CommandCompletionPopupEntry};
     use crate::completion::{CompletionPopup, CompletionPopupEntry};
     use crate::dialogs::{HoverPopup, PickerPopup, PickerPreviewPopup};
-    use crate::lsp::{LspDiagnostic, LspDiagnosticSeverity, LspFileDiagnostics};
+    use crate::lsp::{LspDiagnostic, LspDiagnosticSeverity};
     use crate::mode::Mode;
     use crate::text_buffer::TextBuffer;
     use std::path::PathBuf;
@@ -4502,6 +4514,12 @@ mod tests {
                 })
                 .collect(),
         ));
+    }
+
+    /// Render the content of one row with the editor's current diagnostics.
+    fn rendered_row(editor: &EditorState, row: &ScreenRow, content_width: usize) -> String {
+        render_row_content(editor, editor.active_file_diagnostics(), row, content_width)
+            .into_owned()
     }
 
     /// Strip ANSI control sequences so assertions can inspect visible text only.
@@ -6645,7 +6663,7 @@ mod tests {
             content: "XYZ".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
         let underline_escape: &str = termion::style::Underline.as_ref();
         assert!(rendered.contains("\u{1b}["));
         assert!(rendered.contains("XY"));
@@ -6681,7 +6699,7 @@ mod tests {
             content: "XYZ".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
         let underline_escape: &str = termion::style::Underline.as_ref();
         assert!(rendered.contains("\u{1b}["));
         assert!(rendered.contains('X'));
@@ -6708,7 +6726,7 @@ mod tests {
             content: "let broken = missing_name;".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 80).into_owned();
+        let rendered = rendered_row(&editor, &row, 80);
         assert!(rendered.contains("\u{1b}[4:3m"));
     }
 
@@ -6723,7 +6741,7 @@ mod tests {
             content: "let broken = missing_name;".to_string(),
         };
 
-        let gutter = format_screen_row_gutter(&editor, &row, 2);
+        let gutter = format_screen_row_gutter(&editor, editor.active_file_diagnostics(), &row, 2);
         assert_eq!(gutter.marker, '●');
         assert_eq!(gutter.number_text, " 1 ");
     }
@@ -6743,7 +6761,7 @@ mod tests {
             row_offset: 0,
             content: "(ab)".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
         let bold_count = rendered.matches(bold_escape).count();
 
         assert!(
@@ -6783,7 +6801,7 @@ mod tests {
             row_offset: 0,
             content: "alpha beta alpha".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert_eq!(editor.search_highlight_snapshot(), vec![(0, 5), (11, 16)]);
         assert!(
@@ -6817,7 +6835,7 @@ mod tests {
             row_offset: 0,
             content: "alpha beta alpha".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert!(
             rendered.matches(&search_match_bg).count() >= 2,
@@ -6844,7 +6862,7 @@ mod tests {
             content: "fn bar() { let bar = 1; }".to_string(),
         };
         let plain = render_plain_row_content(&editor, &row.content, true).into_owned();
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert_ne!(
             rendered, plain,
@@ -6877,7 +6895,7 @@ mod tests {
             row_offset: 0,
             content: "bar bar".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert!(
             rendered.matches(&search_match_bg).count() >= 2,
@@ -6913,7 +6931,7 @@ mod tests {
             row_offset: 0,
             content: "(ab)".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
 
         assert!(
             rendered.contains(&selection_bg),
@@ -6945,7 +6963,7 @@ mod tests {
             content: "    .viewport".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
         assert!(rendered.contains("\u{1b}["));
         assert!(rendered.contains(".viewport"));
     }
@@ -6987,7 +7005,7 @@ mod tests {
             content: "beta".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
         assert!(rendered.contains(&current_line_bg));
     }
 
@@ -7015,7 +7033,7 @@ mod tests {
             row_offset: 0,
             content: "abcd".to_string(),
         };
-        let rendered_limit_three = render_row_content(&editor_limit_three, &row, 20).into_owned();
+        let rendered_limit_three = rendered_row(&editor_limit_three, &row, 20);
         let limit_three_count = rendered_limit_three.matches(&overflow_bg).count();
 
         let mut editor_limit_four = EditorState::new(24);
@@ -7026,7 +7044,7 @@ mod tests {
         });
         editor_limit_four.set_color_capability(crate::themes::ColorCapability::Ansi256);
         editor_limit_four.set_cursor(crate::cursor::Cursor::new(1, 0));
-        let rendered_limit_four = render_row_content(&editor_limit_four, &row, 20).into_owned();
+        let rendered_limit_four = rendered_row(&editor_limit_four, &row, 20);
         let limit_four_count = rendered_limit_four.matches(&overflow_bg).count();
 
         assert!(
@@ -7056,7 +7074,7 @@ mod tests {
 
         let rows = build_screen_rows(&editor, 3, 4);
         let wrapped_row = rows.get(1).expect("wrapped continuation row should exist");
-        let rendered = render_row_content(&editor, wrapped_row, 4).into_owned();
+        let rendered = rendered_row(&editor, wrapped_row, 4);
         assert!(
             rendered.contains(&overflow_bg),
             "wrapped continuation rows should keep overflow highlighting"
@@ -7088,7 +7106,7 @@ mod tests {
             row_offset: 0,
             content: "a   bc".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
         assert!(
             rendered.contains(&overflow_bg),
             "overflow highlighting should account for tab-expanded display columns"
@@ -7127,7 +7145,7 @@ mod tests {
         };
         let mut batch = tui::TerminalBatch::new();
 
-        render_screen_row(&mut batch, &editor, layout, &row, CONTENT_START_ROW);
+        render_screen_row(&mut batch, &editor, None, layout, &row, CONTENT_START_ROW);
 
         let output = std::str::from_utf8(batch.as_bytes()).expect("batch output should be UTF-8");
         assert!(
@@ -7162,7 +7180,7 @@ mod tests {
             row_offset: 0,
             content: "comment body".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 76).into_owned();
+        let rendered = rendered_row(&editor, &row, 76);
 
         assert!(
             rendered.contains("\u{1b}[38;5;249m"),
@@ -7236,7 +7254,7 @@ mod tests {
             })
             .expect("one visible syntax-comment row should remain after paging");
         let plain = render_plain_row_content(&editor, &row.content, false).into_owned();
-        let rendered = render_row_content(&editor, row, layout.content_width).into_owned();
+        let rendered = rendered_row(&editor, row, layout.content_width);
 
         assert!(
             rendered != plain,
@@ -7442,7 +7460,7 @@ mod tests {
             row_offset: 0,
             content: "missing_name foo".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         // The search match background must be present to confirm overlap.
         assert!(
@@ -7492,7 +7510,7 @@ mod tests {
             row_offset: 0,
             content: "broken_call foo".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7530,7 +7548,7 @@ mod tests {
             row_offset: 0,
             content: "some_hint_target bar".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7564,7 +7582,7 @@ mod tests {
             row_offset: 0,
             content: "info_symbol baz".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7601,7 +7619,7 @@ mod tests {
             row_offset: 0,
             content: "let broken = missing_name;".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7641,7 +7659,7 @@ mod tests {
             row_offset: 0,
             content: "alpha beta".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert!(
             rendered.contains(&ansi256_bg_escape(search_match_bg)),
