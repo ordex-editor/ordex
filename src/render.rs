@@ -4346,7 +4346,7 @@ fn slice_display_width(input: &str, start_char: usize, max_chars: usize) -> &str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::command_completion::{CommandCompletionPopup, CommandCompletionPopupEntry};
     use crate::completion::{CompletionPopup, CompletionPopupEntry};
@@ -7724,5 +7724,140 @@ mod tests {
                 ..Default::default()
             });
         });
+    }
+
+    /// Hand named durations over to the performance gate, or check them against `ceiling`.
+    #[cfg(all(target_os = "linux", feature = "perf-gates"))]
+    pub(crate) fn report_perf_measurements(
+        measurements: &[(&str, std::time::Duration)],
+        ceiling: std::time::Duration,
+    ) {
+        match std::env::var_os("ORDEX_PERF_OUTPUT") {
+            // CI measures twice on one machine, once per commit under comparison, so the
+            // verdict comes from the ratio and the speed of the machine cancels out.
+            Some(output_path) => {
+                let mut output = json::JsonValue::new_object();
+                for (metric, duration) in measurements {
+                    output[*metric] = (duration.as_secs_f64() * 1000.0).into();
+                }
+                std::fs::write(output_path, output.dump()).expect("write perf measurements");
+            }
+            // A standalone run has nothing to compare against.
+            None => {
+                for (metric, duration) in measurements {
+                    assert!(*duration <= ceiling, "{metric} took {duration:?}");
+                }
+            }
+        }
+    }
+
+    /// Return the median time that a key and its full frame take in a file of 20,000 lines.
+    ///
+    /// Each sample times the frame of `measured`, then types `between` and draws without timing.
+    #[cfg(all(target_os = "linux", feature = "perf-gates"))]
+    fn median_frame_time(
+        prepare: fn(&mut EditorState),
+        measured: Key,
+        between: &[Key],
+    ) -> std::time::Duration {
+        let size = TerminalSize {
+            width: 160,
+            height: 50,
+        };
+        let mut editor = EditorState::new(size.content_height());
+        *editor.buffer_mut() =
+            TextBuffer::from_str(&"let value = compute(\"text\", 1); // note\n".repeat(20_000));
+        editor.set_startup_path("/tmp/frame_perf_gate.rs");
+        editor.set_color_capability(crate::themes::ColorCapability::TrueColor);
+
+        // Start below the first screen, so that moving down scrolls on every key.
+        for character in "100Gzb".chars() {
+            editor.handle_key(Key::Char(character));
+        }
+        prepare(&mut editor);
+        let _ = compose_editor_frame(&mut editor, size, &mut false);
+        let mut durations = (0..101)
+            .map(|_| {
+                let started_at = std::time::Instant::now();
+                editor.handle_key(measured);
+                let frame = compose_editor_frame(&mut editor, size, &mut false);
+                let duration = started_at.elapsed();
+                assert!(!frame.as_bytes().is_empty());
+                for key in between {
+                    editor.handle_key(*key);
+                    let _ = compose_editor_frame(&mut editor, size, &mut false);
+                }
+                duration
+            })
+            .collect::<Vec<_>>();
+        durations.sort_unstable();
+        durations[durations.len() / 2]
+    }
+
+    /// Measure the frames that a user waits for while scrolling and typing.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "perf-gates"))]
+    fn test_frame_perf_gate() {
+        if cfg!(debug_assertions) {
+            panic!("performance gate must run in release mode");
+        }
+        let down = Key::Char('j');
+        let measurements = [
+            (
+                "frame_scroll_highlighted_ms",
+                median_frame_time(|_| {}, down, &[]),
+            ),
+            (
+                "frame_scroll_visual_selection_ms",
+                median_frame_time(
+                    |editor| {
+                        editor.handle_key(Key::Char('V'));
+                    },
+                    down,
+                    &[],
+                ),
+            ),
+            (
+                "frame_scroll_3000_diagnostics_ms",
+                median_frame_time(
+                    |editor| {
+                        let diagnostics = (0..3_000)
+                            .map(|line| (line, 4, 9, LspDiagnosticSeverity::Warning, "unused"))
+                            .collect();
+                        apply_render_test_diagnostics(
+                            editor,
+                            "/tmp/frame_perf_gate.rs",
+                            diagnostics,
+                        );
+                    },
+                    down,
+                    &[],
+                ),
+            ),
+            (
+                "frame_move_with_relative_numbers_ms",
+                median_frame_time(
+                    |editor| {
+                        editor.apply_config(&crate::config::ConfigSettings {
+                            relative_line_numbers: Some(true),
+                            ..Default::default()
+                        });
+                    },
+                    Key::Char('k'),
+                    &[down],
+                ),
+            ),
+            (
+                "frame_type_quote_ms",
+                median_frame_time(
+                    |editor| {
+                        editor.handle_key(Key::Char('O'));
+                    },
+                    Key::Char('"'),
+                    &[Key::Backspace],
+                ),
+            ),
+        ];
+        report_perf_measurements(&measurements, std::time::Duration::from_millis(50));
     }
 }

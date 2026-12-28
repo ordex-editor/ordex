@@ -19,5 +19,5 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Compare file-picker scan performance against the baseline
+      - name: Compare file-picker scan and frame performance against the baseline
         run: cargo run --manifest-path crates/perf_compare/Cargo.toml --release -- --max-ratio 1.20
