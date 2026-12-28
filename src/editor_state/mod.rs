@@ -3550,6 +3550,10 @@ impl EditorState {
             return false;
         }
         self.active_lsp_completion = None;
+        if result.outcome == CompletionLookupOutcome::Dropped {
+            // The queued edits still have to reach the server.
+            return false;
+        }
         self.finish_document_sync(result.buffer_id, result.document_version, true);
         let Some(identity) = self.current_completion_identity_for_request(&result.request) else {
             self.completion_session = None;
@@ -3735,7 +3739,10 @@ impl EditorState {
         {
             return false;
         }
-        self.finish_document_sync(result.buffer_id, result.document_version, true);
+        // After a dropped request, the queued edits still have to reach the server.
+        if result.outcome != SignatureHelpLookupOutcome::Dropped {
+            self.finish_document_sync(result.buffer_id, result.document_version, true);
+        }
         self.active_signature_help_lookup = None;
         // A server still loading its workspace can take seconds to answer, which
         // is long enough for the cursor to leave the call the request asked
@@ -3752,7 +3759,7 @@ impl EditorState {
                     Some(SignatureHelpPopup::new(&help, lookup.anchor_char_idx));
                 self.clear_status_message();
             }
-            SignatureHelpLookupOutcome::NotFound => {
+            SignatureHelpLookupOutcome::NotFound | SignatureHelpLookupOutcome::Dropped => {
                 self.signature_help_popup = None;
             }
             SignatureHelpLookupOutcome::UnsupportedFile(message)
@@ -16312,6 +16319,60 @@ fn nested() {
         assert_eq!(editor.active_signature_help_lookup, None);
         assert_eq!(editor.signature_help_popup, None);
         assert_eq!(editor.status_message.as_deref(), Some("keep typing"));
+    }
+
+    /// Dropped popup requests must leave queued edits and their scheduled sync alone.
+    ///
+    /// Such a request sent nothing, so treating its edits as synced would leave
+    /// the server with outdated text.
+    #[test]
+    fn test_dropped_popup_requests_keep_queued_edits() {
+        let mut editor = create_editor_with_content("alpha");
+        editor.file_path = PathBuf::from("src/main.rs");
+        let sync_at = Instant::now();
+        let changes = vec![LspTextChange {
+            range: None,
+            text: "alpha".to_string(),
+        }];
+        editor.pending_lsp_sync_at = Some(sync_at);
+        editor.pending_lsp_changes = changes.clone();
+        let document_version = editor.lsp_document_version;
+        let request = CompletionRequest::new(
+            editor.active_buffer_id,
+            1,
+            build_lsp_trigger_request_identity(5),
+        );
+        editor.active_lsp_completion = Some(ActiveLspCompletion {
+            request: request.clone(),
+            document_version,
+        });
+        editor.active_signature_help_lookup = Some(ActiveSignatureHelpLookup {
+            token: 9,
+            document_version,
+            cursor_char_idx: 5,
+            anchor_char_idx: 5,
+        });
+
+        editor.apply_completion_lookup_result(CompletionLookupResult {
+            buffer_id: editor.active_buffer_id,
+            document_version,
+            request,
+            popup_anchor_char_idx: 5,
+            outcome: CompletionLookupOutcome::Dropped,
+        });
+        editor.apply_signature_help_lookup_result(SignatureHelpLookupResult {
+            buffer_id: editor.active_buffer_id,
+            lookup_token: 9,
+            document_version,
+            missing_server_binary: false,
+            outcome: SignatureHelpLookupOutcome::Dropped,
+        });
+
+        // Neither lookup is in flight any more, so the next keystroke can ask again.
+        assert!(editor.active_lsp_completion.is_none());
+        assert!(editor.active_signature_help_lookup.is_none());
+        assert_eq!(editor.pending_lsp_sync_at, Some(sync_at));
+        assert_eq!(editor.pending_lsp_changes, changes);
     }
 
     /// Go-to-definition should force a full sync whenever the buffer is modified.

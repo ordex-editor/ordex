@@ -3,7 +3,7 @@
 use super::protocol::LspProgressNotification;
 use crate::spinner::Spinner;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Maximum number of progress body lines shown above the footer line.
@@ -26,11 +26,22 @@ pub(crate) struct LspProgressEvent {
     pub(crate) notification: LspProgressNotification,
 }
 
+/// One server that cannot start yet, and what holds it up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WaitingServer {
+    /// User-facing label of the server.
+    pub(crate) server_name: &'static str,
+    /// What the server waits for, as the overlay words it.
+    pub(crate) reason: &'static str,
+}
+
 /// One bounded tracker that converts LSP progress notifications into UI lines.
 #[derive(Debug, Default)]
 pub(crate) struct ProgressTracker {
     workspaces: HashMap<PathBuf, WorkspaceProgress>,
     recent_entries: Vec<RecentProgressEntry>,
+    /// Servers that cannot start yet, shown for as long as they wait.
+    waiting_servers: Vec<WaitingServer>,
     /// Monotonic sequence assigned to each incoming progress update so the tracker
     /// can keep newest-visible entries ordered without consulting wall-clock time.
     next_update_order: u64,
@@ -147,6 +158,16 @@ impl ProgressTracker {
         self.overlay_lines()
     }
 
+    /// Replace the servers shown as waiting to start.
+    ///
+    /// Returns `true` when the overlay must be redrawn for it, and `false` when
+    /// the same servers were already shown.
+    pub(crate) fn set_waiting_servers(&mut self, waiting_servers: Vec<WaitingServer>) -> bool {
+        let changed = self.waiting_servers != waiting_servers;
+        self.waiting_servers = waiting_servers;
+        changed
+    }
+
     /// Advance one quiet overlay poll and return the visible lines.
     pub(crate) fn poll_visible_lines(&mut self) -> Vec<String> {
         if self.has_active_entries() {
@@ -204,12 +225,16 @@ impl ProgressTracker {
         // The overlay shows the freshest tasks while preserving top-to-bottom
         // reading order inside the overlay.
         entries.sort_by_key(|(order, _)| Reverse(*order));
-        entries.truncate(MAX_VISIBLE_PROGRESS_ENTRIES);
-        entries.sort_by_key(|(order, _)| *order);
-        let mut lines = entries
-            .into_iter()
-            .map(|(_, line)| line)
+        // Waiting servers come first, since nothing else explains their silence.
+        let mut lines = self
+            .waiting_servers
+            .iter()
+            .take(MAX_VISIBLE_PROGRESS_ENTRIES)
+            .map(|waiting| format!("{}: {}", waiting.server_name, waiting.reason))
             .collect::<Vec<_>>();
+        entries.truncate(MAX_VISIBLE_PROGRESS_ENTRIES - lines.len());
+        entries.sort_by_key(|(order, _)| *order);
+        lines.extend(entries.into_iter().map(|(_, line)| line));
         if lines.is_empty() {
             return lines;
         }
@@ -245,11 +270,16 @@ impl ProgressTracker {
         format!("{label} {}", self.spinner.current_frame())
     }
 
-    /// Return whether any active progress entry is still tracked.
+    /// Return whether any progress entry is active or any server waits to start.
+    ///
+    /// Returns `true` while at least one of them is shown, and `false` when only
+    /// completed entries or nothing at all remain.
     fn has_active_entries(&self) -> bool {
-        self.workspaces
-            .values()
-            .any(|workspace| !workspace.entries.is_empty())
+        !self.waiting_servers.is_empty()
+            || self
+                .workspaces
+                .values()
+                .any(|workspace| !workspace.entries.is_empty())
     }
 
     /// Count distinct workspaces across both active and recently completed entries.
@@ -272,35 +302,9 @@ impl ProgressTracker {
         roots.len()
     }
 
-    /// Count distinct visible server labels across active and recent entries.
-    fn visible_server_count(&self) -> usize {
-        let mut servers = Vec::<&str>::new();
-        for server_name in self.workspaces.values().flat_map(|workspace| {
-            workspace
-                .entries
-                .values()
-                .map(|entry| entry.server_name.as_str())
-        }) {
-            if !servers.contains(&server_name) {
-                servers.push(server_name);
-            }
-        }
-        for server_name in self
-            .recent_entries
-            .iter()
-            .map(|entry| entry.entry.server_name.as_str())
-        {
-            if !servers.contains(&server_name) {
-                servers.push(server_name);
-            }
-        }
-        servers.len()
-    }
-
-    /// Return the only visible server label when all lines share the same owner.
-    fn visible_server_name(&self) -> Option<&str> {
-        let mut visible = self
-            .workspaces
+    /// Return the server label of every visible line, in no particular order.
+    fn visible_server_names(&self) -> impl Iterator<Item = &str> {
+        self.workspaces
             .values()
             .flat_map(|workspace| {
                 workspace
@@ -312,7 +316,22 @@ impl ProgressTracker {
                 self.recent_entries
                     .iter()
                     .map(|entry| entry.entry.server_name.as_str()),
-            );
+            )
+            .chain(
+                self.waiting_servers
+                    .iter()
+                    .map(|waiting| waiting.server_name),
+            )
+    }
+
+    /// Count the distinct server labels across all visible lines.
+    fn visible_server_count(&self) -> usize {
+        self.visible_server_names().collect::<HashSet<_>>().len()
+    }
+
+    /// Return the only visible server label when all lines share the same owner.
+    fn visible_server_name(&self) -> Option<&str> {
+        let mut visible = self.visible_server_names();
         let first = visible.next()?;
         if visible.all(|name| name == first) {
             Some(first)
@@ -536,6 +555,28 @@ mod tests {
         }
 
         assert!(tracker.poll_visible_lines().is_empty());
+    }
+
+    /// A waiting server must stay visible until it is withdrawn, however many polls pass.
+    #[test]
+    fn test_progress_tracker_shows_waiting_servers_until_they_are_withdrawn() {
+        let waiting = vec![WaitingServer {
+            server_name: "rust-analyzer",
+            reason: "waiting for cargo metadata",
+        }];
+        let mut tracker = ProgressTracker::default();
+        assert!(tracker.set_waiting_servers(waiting.clone()));
+        assert!(!tracker.set_waiting_servers(waiting));
+
+        for _ in 0..=ACTIVE_PROGRESS_STALE_POLLS {
+            let lines = tracker.poll_visible_lines();
+            assert_eq!(lines[0], "rust-analyzer: waiting for cargo metadata");
+            assert!(lines[1].starts_with("rust-analyzer "));
+        }
+
+        assert!(tracker.set_waiting_servers(Vec::new()));
+        assert!(!tracker.has_visible_lines());
+        assert!(tracker.overlay_lines().is_empty());
     }
 
     /// Verify multiple visible servers switch the footer to a generic LSP label.

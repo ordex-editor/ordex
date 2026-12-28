@@ -7,7 +7,7 @@
 //! that may wait forever stays on [`InputSource`], whose private stdin handle is
 //! unreachable from the decoding module.
 
-use super::super::unsafe_io;
+use crate::tui::unsafe_io;
 use crate::unsafe_io::poll_fd;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -183,7 +183,7 @@ pub(super) fn clear_pending_bytes() {
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
-    reason = "test fixtures wait for helpers they control, with no event loop to stall"
+    reason = "test threads wait for helpers they control, and no editor runs on those threads"
 )]
 mod tests {
     use super::*;
@@ -205,10 +205,11 @@ mod tests {
     #[test]
     #[allow(
         clippy::disallowed_types,
-        reason = "serializes tests over the process-wide stdin, which has no owner thread"
+        reason = "test threads take this lock in turn to use the process-wide stdin, which has \
+                  no owner thread"
     )]
     fn test_read_byte_within_retries_after_spurious_pollin() {
-        use super::super::super::unsafe_io::{
+        use crate::tui::unsafe_io::{
             PtyPair, StdinGuard, redirect_stdin_to_fd, set_raw_mode_fd, write_byte_to_fd,
         };
         use std::os::fd::AsRawFd;

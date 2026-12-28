@@ -357,7 +357,8 @@ impl Terminal {
         if pending_queue_has_bytes() {
             #[allow(
                 clippy::disallowed_methods,
-                reason = "the lookahead queue is non-empty, so the first byte is already in hand"
+                reason = "runs on the editor thread, which does not wait here because the \
+                          lookahead queue already holds the first byte"
             )]
             return Self::read_input_event().map(Some);
         }

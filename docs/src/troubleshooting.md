@@ -19,6 +19,12 @@ reset
 - Check write permissions for the target path.
 - Confirm the status/message line for save errors.
 
+## Overlay Says "waiting for cargo metadata"
+
+- Ordex asks Cargo for the workspace of a Rust file before it starts `rust-analyzer`, and shows this line when the answer takes more than a second.
+- The usual cause is `rustup` installing the toolchain that `rust-toolchain.toml` pins, which can take minutes.
+- You can keep editing and saving. Lookups such as go-to-definition run once Cargo has answered; completion and signature help stay off until then.
+
 ## Configuration Warnings at Startup
 
 - Ordex prints configuration warnings to stderr and still starts when recovery is possible.

@@ -1,5 +1,7 @@
-// Test fixtures wait for short helper commands, with no event loop to stall.
-#![allow(clippy::disallowed_methods)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test threads wait for short helper commands, and no editor runs on those threads"
+)]
 
 use std::process::Command;
 use std::time::Duration;
