@@ -1,5 +1,7 @@
-// Test fixtures wait for short helper commands, with no event loop to stall.
-#![allow(clippy::disallowed_methods)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test threads wait for short helper commands, and no editor runs on those threads"
+)]
 
 #[cfg(target_os = "linux")]
 mod linux_clipboard {
@@ -90,7 +92,8 @@ mod linux_clipboard {
     /// exclusive access to the process-global clipboard resources.
     #[allow(
         clippy::disallowed_types,
-        reason = "serializes tests over the desktop clipboard, which has no owner thread"
+        reason = "test threads wait here for their turn to use the desktop clipboard, which has \
+                  no owner thread"
     )]
     fn clipboard_test_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

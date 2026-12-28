@@ -7,6 +7,7 @@ use super::manager::{
 };
 use super::server::LspRouteKind;
 use std::collections::HashMap;
+use std::mem;
 use std::path::{Path, PathBuf};
 
 /// One editor request that needs the sessions of one file.
@@ -58,21 +59,38 @@ impl LspRequest {
     /// Returns `true` when the editor would ignore the outcome of `earlier` or
     /// this request carries newer text, and `false` when both must still run.
     fn replaces(&self, earlier: &Self) -> bool {
-        match (self, earlier) {
+        match self {
             // The editor tracks one lookup of each kind and drops older results.
-            (Self::Navigation { .. }, Self::Navigation { .. })
-            | (Self::Hover(_), Self::Hover(_))
-            | (Self::SignatureHelp(_), Self::SignatureHelp(_))
-            | (Self::Completion(_), Self::Completion(_))
-            | (Self::Rename(_), Self::Rename(_))
-            | (Self::CodeAction(_), Self::CodeAction(_)) => true,
-            (Self::Sync(newer), Self::Sync(older)) => newer.buffer_id == older.buffer_id,
-            (Self::Save(newer), Self::Sync(older)) => newer.buffer_id == older.buffer_id,
-            // A save-as still has to close the document's former path.
-            (Self::Save(newer), Self::Save(older)) => {
-                newer.buffer_id == older.buffer_id && older.previous_file_path.is_none()
-            }
-            _ => false,
+            Self::Navigation { .. }
+            | Self::Hover(_)
+            | Self::SignatureHelp(_)
+            | Self::Completion(_)
+            | Self::Rename(_)
+            | Self::CodeAction(_) => mem::discriminant(self) == mem::discriminant(earlier),
+            Self::Sync(newer) => match earlier {
+                Self::Sync(older) => newer.buffer_id == older.buffer_id,
+                // The server still has to receive `didSave` for an earlier save.
+                Self::Save(_)
+                | Self::Navigation { .. }
+                | Self::Hover(_)
+                | Self::SignatureHelp(_)
+                | Self::Completion(_)
+                | Self::Rename(_)
+                | Self::CodeAction(_) => false,
+            },
+            Self::Save(newer) => match earlier {
+                Self::Sync(older) => newer.buffer_id == older.buffer_id,
+                // A save-as still has to close the document's former path.
+                Self::Save(older) => {
+                    newer.buffer_id == older.buffer_id && older.previous_file_path.is_none()
+                }
+                Self::Navigation { .. }
+                | Self::Hover(_)
+                | Self::SignatureHelp(_)
+                | Self::Completion(_)
+                | Self::Rename(_)
+                | Self::CodeAction(_) => false,
+            },
         }
     }
 }
@@ -93,7 +111,7 @@ impl DeferredRequests {
         parked.push(request);
     }
 
-    /// Take the requests parked for `manifest_path`, oldest first.
+    /// Remove and return all requests parked for `manifest_path`, in the order they arrived.
     pub(super) fn take(&mut self, manifest_path: &Path) -> Vec<LspRequest> {
         self.by_manifest.remove(manifest_path).unwrap_or_default()
     }

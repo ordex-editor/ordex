@@ -228,6 +228,7 @@ pub(crate) fn should_ignore_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp::protocol::LspPosition;
 
     /// Build one diagnostic with the supplied start and end coordinates.
     fn diagnostic(
@@ -238,11 +239,11 @@ mod tests {
     ) -> LspDiagnostic {
         LspDiagnostic {
             range: LspRange {
-                start: super::super::protocol::LspPosition {
+                start: LspPosition {
                     line,
                     character: start,
                 },
-                end: super::super::protocol::LspPosition {
+                end: LspPosition {
                     line,
                     character: end,
                 },

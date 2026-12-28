@@ -698,23 +698,25 @@ impl LspManager {
         match request {
             LspRequest::Completion(snapshot) => {
                 self.pending_completion_requests += 1;
-                let _ = self.completion_sender.send(CompletionLookupResult {
+                let result = CompletionLookupResult {
                     buffer_id: snapshot.buffer_id,
                     document_version: snapshot.document_version,
                     request: snapshot.request,
                     popup_anchor_char_idx: snapshot.popup_anchor_char_idx,
                     outcome: CompletionLookupOutcome::Dropped,
-                });
+                };
+                send_unless_editor_quit(&self.completion_sender, result);
             }
             LspRequest::SignatureHelp(snapshot) => {
                 self.pending_signature_help_requests += 1;
-                let _ = self.signature_help_sender.send(SignatureHelpLookupResult {
+                let result = SignatureHelpLookupResult {
                     buffer_id: snapshot.buffer_id,
                     lookup_token: snapshot.lookup_token,
                     document_version: snapshot.document_version,
                     missing_server_binary: false,
                     outcome: SignatureHelpLookupOutcome::Dropped,
-                });
+                };
+                send_unless_editor_quit(&self.signature_help_sender, result);
             }
             request @ (LspRequest::Navigation { .. }
             | LspRequest::Hover(_)
@@ -725,7 +727,7 @@ impl LspManager {
         }
     }
 
-    /// Run `request` on `sessions`, or report why there are none.
+    /// Run `request` on `sessions`, or report the error that prevented finding them.
     fn run(&mut self, request: LspRequest, sessions: Result<Vec<SessionKey>, WorkspaceError>) {
         match request {
             LspRequest::Navigation { snapshot, kind } => {
@@ -758,7 +760,7 @@ impl LspManager {
         }
     }
 
-    /// Look up hover text on `sessions`, or report why there are none.
+    /// Look up hover text on `sessions`, or report the error that prevented finding them.
     fn run_hover(
         &mut self,
         snapshot: HoverRequestSnapshot,
@@ -769,12 +771,15 @@ impl LspManager {
         let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
-                let _ = sender.send(HoverLookupResult {
-                    buffer_id: snapshot.buffer_id,
-                    lookup_token: snapshot.lookup_token,
-                    document_version: snapshot.document_version,
-                    outcome: workspace_error_hover_outcome(&error),
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    HoverLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome: workspace_error_hover_outcome(&error),
+                    },
+                );
                 return;
             }
         };
@@ -799,27 +804,34 @@ impl LspManager {
                     deferred_unavailable = Some(message);
                     continue;
                 }
-                let _ = sender.send(HoverLookupResult {
+                send_unless_editor_quit(
+                    &sender,
+                    HoverLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome,
+                    },
+                );
+                return;
+            }
+            send_unless_editor_quit(
+                &sender,
+                HoverLookupResult {
                     buffer_id: snapshot.buffer_id,
                     lookup_token: snapshot.lookup_token,
                     document_version: snapshot.document_version,
-                    outcome,
-                });
-                return;
-            }
-            let _ = sender.send(HoverLookupResult {
-                buffer_id: snapshot.buffer_id,
-                lookup_token: snapshot.lookup_token,
-                document_version: snapshot.document_version,
-                outcome: HoverLookupOutcome::Unavailable(
-                    deferred_unavailable
-                        .unwrap_or_else(|| "no available language server for hover".to_string()),
-                ),
-            });
+                    outcome: HoverLookupOutcome::Unavailable(
+                        deferred_unavailable.unwrap_or_else(|| {
+                            "no available language server for hover".to_string()
+                        }),
+                    ),
+                },
+            );
         });
     }
 
-    /// Look up signature help on `sessions`, or report why there are none.
+    /// Look up signature help on `sessions`, or report the error that prevented finding them.
     fn run_signature_help(
         &mut self,
         snapshot: SignatureHelpRequestSnapshot,
@@ -830,13 +842,16 @@ impl LspManager {
         let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
-                let _ = sender.send(SignatureHelpLookupResult {
-                    buffer_id: snapshot.buffer_id,
-                    lookup_token: snapshot.lookup_token,
-                    document_version: snapshot.document_version,
-                    missing_server_binary: false,
-                    outcome: workspace_error_signature_help_outcome(&error),
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    SignatureHelpLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        missing_server_binary: false,
+                        outcome: workspace_error_signature_help_outcome(&error),
+                    },
+                );
                 return;
             }
         };
@@ -866,30 +881,36 @@ impl LspManager {
                     deferred_missing_server_binary = missing_server_binary;
                     continue;
                 }
-                let _ = sender.send(SignatureHelpLookupResult {
+                send_unless_editor_quit(
+                    &sender,
+                    SignatureHelpLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        missing_server_binary,
+                        outcome,
+                    },
+                );
+                return;
+            }
+            send_unless_editor_quit(
+                &sender,
+                SignatureHelpLookupResult {
                     buffer_id: snapshot.buffer_id,
                     lookup_token: snapshot.lookup_token,
                     document_version: snapshot.document_version,
-                    missing_server_binary,
-                    outcome,
-                });
-                return;
-            }
-            let _ = sender.send(SignatureHelpLookupResult {
-                buffer_id: snapshot.buffer_id,
-                lookup_token: snapshot.lookup_token,
-                document_version: snapshot.document_version,
-                missing_server_binary: deferred_missing_server_binary,
-                outcome: SignatureHelpLookupOutcome::Unavailable(
-                    deferred_unavailable.unwrap_or_else(|| {
-                        "no available language server for signature help".to_string()
-                    }),
-                ),
-            });
+                    missing_server_binary: deferred_missing_server_binary,
+                    outcome: SignatureHelpLookupOutcome::Unavailable(
+                        deferred_unavailable.unwrap_or_else(|| {
+                            "no available language server for signature help".to_string()
+                        }),
+                    ),
+                },
+            );
         });
     }
 
-    /// Look up completions on `sessions`, or report why there are none.
+    /// Look up completions on `sessions`, or report the error that prevented finding them.
     fn run_completion(
         &mut self,
         snapshot: CompletionRequestSnapshot,
@@ -913,13 +934,16 @@ impl LspManager {
         let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
-                let _ = sender.send(CompletionLookupResult {
-                    buffer_id,
-                    document_version,
-                    request: completion_request,
-                    popup_anchor_char_idx,
-                    outcome: workspace_error_completion_outcome(&error),
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    CompletionLookupResult {
+                        buffer_id,
+                        document_version,
+                        request: completion_request,
+                        popup_anchor_char_idx,
+                        outcome: workspace_error_completion_outcome(&error),
+                    },
+                );
                 return;
             }
         };
@@ -944,30 +968,36 @@ impl LspManager {
                     deferred_unavailable = Some(message);
                     continue;
                 }
-                let _ = sender.send(CompletionLookupResult {
-                    buffer_id,
-                    document_version,
-                    request: completion_request.clone(),
-                    popup_anchor_char_idx,
-                    outcome,
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    CompletionLookupResult {
+                        buffer_id,
+                        document_version,
+                        request: completion_request.clone(),
+                        popup_anchor_char_idx,
+                        outcome,
+                    },
+                );
                 return;
             }
-            let _ = sender.send(CompletionLookupResult {
-                buffer_id,
-                document_version,
-                request: completion_request,
-                popup_anchor_char_idx,
-                outcome: CompletionLookupOutcome::Unavailable(
-                    deferred_unavailable.unwrap_or_else(|| {
-                        "no available language server for completion".to_string()
-                    }),
-                ),
-            });
+            send_unless_editor_quit(
+                &sender,
+                CompletionLookupResult {
+                    buffer_id,
+                    document_version,
+                    request: completion_request,
+                    popup_anchor_char_idx,
+                    outcome: CompletionLookupOutcome::Unavailable(
+                        deferred_unavailable.unwrap_or_else(|| {
+                            "no available language server for completion".to_string()
+                        }),
+                    ),
+                },
+            );
         });
     }
 
-    /// Look up one rename on `sessions`, or report why there are none.
+    /// Look up one rename on `sessions`, or report the error that prevented finding them.
     fn run_rename(
         &mut self,
         snapshot: RenameRequestSnapshot,
@@ -978,12 +1008,15 @@ impl LspManager {
         let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
-                let _ = sender.send(RenameLookupResult {
-                    buffer_id: snapshot.buffer_id,
-                    lookup_token: snapshot.lookup_token,
-                    document_version: snapshot.document_version,
-                    outcome: workspace_error_rename_outcome(&error),
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    RenameLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome: workspace_error_rename_outcome(&error),
+                    },
+                );
                 return;
             }
         };
@@ -1009,27 +1042,34 @@ impl LspManager {
                     deferred_unavailable = Some(message);
                     continue;
                 }
-                let _ = sender.send(RenameLookupResult {
+                send_unless_editor_quit(
+                    &sender,
+                    RenameLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome,
+                    },
+                );
+                return;
+            }
+            send_unless_editor_quit(
+                &sender,
+                RenameLookupResult {
                     buffer_id: snapshot.buffer_id,
                     lookup_token: snapshot.lookup_token,
                     document_version: snapshot.document_version,
-                    outcome,
-                });
-                return;
-            }
-            let _ = sender.send(RenameLookupResult {
-                buffer_id: snapshot.buffer_id,
-                lookup_token: snapshot.lookup_token,
-                document_version: snapshot.document_version,
-                outcome: RenameLookupOutcome::Unavailable(
-                    deferred_unavailable
-                        .unwrap_or_else(|| "no available language server for rename".to_string()),
-                ),
-            });
+                    outcome: RenameLookupOutcome::Unavailable(
+                        deferred_unavailable.unwrap_or_else(|| {
+                            "no available language server for rename".to_string()
+                        }),
+                    ),
+                },
+            );
         });
     }
 
-    /// Look up code actions on `sessions`, or report why there are none.
+    /// Look up code actions on `sessions`, or report the error that prevented finding them.
     fn run_code_actions(
         &mut self,
         snapshot: CodeActionRequestSnapshot,
@@ -1040,12 +1080,15 @@ impl LspManager {
         let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
-                let _ = sender.send(CodeActionLookupResult {
-                    buffer_id: snapshot.buffer_id,
-                    lookup_token: snapshot.lookup_token,
-                    document_version: snapshot.document_version,
-                    outcome: workspace_error_code_action_outcome(&error),
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    CodeActionLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome: workspace_error_code_action_outcome(&error),
+                    },
+                );
                 return;
             }
         };
@@ -1068,26 +1111,34 @@ impl LspManager {
                     deferred_unavailable = Some(message);
                     continue;
                 }
-                let _ = sender.send(CodeActionLookupResult {
+                send_unless_editor_quit(
+                    &sender,
+                    CodeActionLookupResult {
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome,
+                    },
+                );
+                return;
+            }
+            send_unless_editor_quit(
+                &sender,
+                CodeActionLookupResult {
                     buffer_id: snapshot.buffer_id,
                     lookup_token: snapshot.lookup_token,
                     document_version: snapshot.document_version,
-                    outcome,
-                });
-                return;
-            }
-            let _ = sender.send(CodeActionLookupResult {
-                buffer_id: snapshot.buffer_id,
-                lookup_token: snapshot.lookup_token,
-                document_version: snapshot.document_version,
-                outcome: CodeActionLookupOutcome::Unavailable(deferred_unavailable.unwrap_or_else(
-                    || "no available language server for code actions".to_string(),
-                )),
-            });
+                    outcome: CodeActionLookupOutcome::Unavailable(
+                        deferred_unavailable.unwrap_or_else(|| {
+                            "no available language server for code actions".to_string()
+                        }),
+                    ),
+                },
+            );
         });
     }
 
-    /// Look up navigation targets on `sessions`, or report why there are none.
+    /// Look up navigation targets on `sessions`, or report the error that prevented finding them.
     fn run_navigation(
         &mut self,
         snapshot: NavigationRequestSnapshot,
@@ -1099,13 +1150,16 @@ impl LspManager {
         let sessions = match sessions {
             Ok(sessions) => sessions,
             Err(error) => {
-                let _ = sender.send(NavigationLookupResult {
-                    kind,
-                    buffer_id: snapshot.buffer_id,
-                    lookup_token: snapshot.lookup_token,
-                    document_version: snapshot.document_version,
-                    outcome: workspace_error_outcome(&error),
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    NavigationLookupResult {
+                        kind,
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome: workspace_error_outcome(&error),
+                    },
+                );
                 return;
             }
         };
@@ -1134,30 +1188,38 @@ impl LspManager {
                     deferred_unavailable = Some(message);
                     continue;
                 }
-                let _ = sender.send(NavigationLookupResult {
+                send_unless_editor_quit(
+                    &sender,
+                    NavigationLookupResult {
+                        kind,
+                        buffer_id: snapshot.buffer_id,
+                        lookup_token: snapshot.lookup_token,
+                        document_version: snapshot.document_version,
+                        outcome,
+                    },
+                );
+                return;
+            }
+            send_unless_editor_quit(
+                &sender,
+                NavigationLookupResult {
                     kind,
                     buffer_id: snapshot.buffer_id,
                     lookup_token: snapshot.lookup_token,
                     document_version: snapshot.document_version,
-                    outcome,
-                });
-                return;
-            }
-            let _ = sender.send(NavigationLookupResult {
-                kind,
-                buffer_id: snapshot.buffer_id,
-                lookup_token: snapshot.lookup_token,
-                document_version: snapshot.document_version,
-                outcome: NavigationLookupOutcome::Unavailable(
-                    deferred_unavailable.unwrap_or_else(|| {
-                        "no available language server for navigation".to_string()
-                    }),
-                ),
-            });
+                    outcome: NavigationLookupOutcome::Unavailable(
+                        deferred_unavailable.unwrap_or_else(|| {
+                            "no available language server for navigation".to_string()
+                        }),
+                    ),
+                },
+            );
         });
     }
 
-    /// Sync one document to `sessions`, or report why there are none.
+    /// Sync one document to `sessions`.
+    ///
+    /// An error that prevented finding the sessions is reported as a failed or unsupported sync.
     fn run_document_sync(
         &mut self,
         snapshot: DocumentSyncSnapshot,
@@ -1170,17 +1232,23 @@ impl LspManager {
             Err(
                 WorkspaceError::UnsupportedFileType(_) | WorkspaceError::UnsupportedProject { .. },
             ) => {
-                let _ = sender.send(DocumentSyncOutcome::Unsupported {
-                    buffer_id: snapshot.buffer_id,
-                    document_version: snapshot.document_version,
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    DocumentSyncOutcome::Unsupported {
+                        buffer_id: snapshot.buffer_id,
+                        document_version: snapshot.document_version,
+                    },
+                );
                 return;
             }
             Err(_) => {
-                let _ = sender.send(DocumentSyncOutcome::Failed {
-                    buffer_id: snapshot.buffer_id,
-                    document_version: snapshot.document_version,
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    DocumentSyncOutcome::Failed {
+                        buffer_id: snapshot.buffer_id,
+                        document_version: snapshot.document_version,
+                    },
+                );
                 return;
             }
         };
@@ -1208,11 +1276,13 @@ impl LspManager {
                     document_version: snapshot.document_version,
                 }
             };
-            let _ = sender.send(outcome);
+            send_unless_editor_quit(&sender, outcome);
         });
     }
 
-    /// Sync one saved document to `sessions` and send `didSave`, or report why there are none.
+    /// Sync one saved document to `sessions` and send `didSave`.
+    ///
+    /// An error that prevented finding the sessions is reported as a failed or unsupported sync.
     fn run_document_save(
         &mut self,
         snapshot: DocumentSaveSnapshot,
@@ -1232,17 +1302,23 @@ impl LspManager {
             Err(
                 WorkspaceError::UnsupportedFileType(_) | WorkspaceError::UnsupportedProject { .. },
             ) => {
-                let _ = sender.send(DocumentSyncOutcome::Unsupported {
-                    buffer_id: snapshot.buffer_id,
-                    document_version: snapshot.document_version,
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    DocumentSyncOutcome::Unsupported {
+                        buffer_id: snapshot.buffer_id,
+                        document_version: snapshot.document_version,
+                    },
+                );
                 return;
             }
             Err(_) => {
-                let _ = sender.send(DocumentSyncOutcome::Failed {
-                    buffer_id: snapshot.buffer_id,
-                    document_version: snapshot.document_version,
-                });
+                send_unless_editor_quit(
+                    &sender,
+                    DocumentSyncOutcome::Failed {
+                        buffer_id: snapshot.buffer_id,
+                        document_version: snapshot.document_version,
+                    },
+                );
                 return;
             }
         };
@@ -1295,7 +1371,7 @@ impl LspManager {
                     document_version,
                 }
             };
-            let _ = sender.send(outcome);
+            send_unless_editor_quit(&sender, outcome);
         });
     }
 
@@ -1931,6 +2007,14 @@ fn targets_to_outcome(targets: Vec<SessionNavigationTarget>) -> NavigationLookup
     }
 }
 
+/// Send the `result` of one request to the editor.
+///
+/// The send fails only once the editor has quit and dropped the receiver, and then
+/// nothing is left to show the result.
+fn send_unless_editor_quit<T>(sender: &Sender<T>, result: T) {
+    let _ = sender.send(result);
+}
+
 /// Convert one session-owned target into the editor-facing picker representation.
 fn map_navigation_target(target: SessionNavigationTarget) -> NavigationTarget {
     NavigationTarget {
@@ -1957,7 +2041,7 @@ mod tests {
     use crate::completion::{
         CompletionRequest, CompletionRequestContext, CompletionRequestIdentity,
     };
-    use crate::lsp::project::resolver::ScriptedCargo;
+    use crate::lsp::project::resolver::tests::ScriptedCargo;
     use crate::lsp::server::{RUFF, RUST_ANALYZER, TY};
     use std::fs;
     use std::path::Path;

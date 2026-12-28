@@ -51,7 +51,8 @@ fn pty_test_lock() -> &'static Mutex<()> {
 /// Acquire a mutex guard even when a prior panic poisoned the lock.
 #[allow(
     clippy::disallowed_types,
-    reason = "recovers the PTY test lock, which serializes tests with no owner thread"
+    reason = "test threads wait here for their turn to run a PTY test, and no editor runs on \
+              those threads"
 )]
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -1136,7 +1137,7 @@ mod tests {
     #[test]
     #[allow(
         clippy::disallowed_types,
-        reason = "exercises the poison recovery of the PTY test lock"
+        reason = "only this test's thread takes the lock, to exercise its poison recovery"
     )]
     fn lock_unpoisoned_recovers_after_panic() {
         let mutex = Mutex::new(());

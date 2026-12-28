@@ -960,7 +960,7 @@ impl SearchSummary {
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
-    reason = "test fixtures wait for short helper commands, with no event loop to stall"
+    reason = "test threads wait for short helper commands, and no editor runs on those threads"
 )]
 mod tests {
     use super::*;

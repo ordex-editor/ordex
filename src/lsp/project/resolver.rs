@@ -4,10 +4,10 @@
 //! filesystem and from its cache. Whatever needs Cargo goes to the resolver
 //! thread, which is the only place that waits for `cargo metadata`.
 
-use super::super::process_group::ProcessGroup;
-use super::super::progress::WaitingServer;
-use super::super::server::LspServerDescriptor;
 use super::{ProjectWorkspace, WorkspaceDetection, WorkspaceError, locate_workspace, rust};
+use crate::lsp::process_group::ProcessGroup;
+use crate::lsp::progress::WaitingServer;
+use crate::lsp::server::LspServerDescriptor;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -179,28 +179,6 @@ impl WorkspaceResolver {
         }
     }
 
-    /// Return the workspace of `path` for `server`, waiting for Cargo when it is needed.
-    #[cfg(test)]
-    pub(crate) fn wait_for_workspace(
-        &mut self,
-        path: &Path,
-        server: &'static LspServerDescriptor,
-    ) -> Result<ProjectWorkspace, WorkspaceError> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            match self.resolve(path, server)? {
-                WorkspaceLookup::Ready(workspace) => return Ok(workspace),
-                WorkspaceLookup::Pending { .. } => {}
-            }
-            thread::sleep(Duration::from_millis(5));
-            // A failure is reported once here and would start over when asked again.
-            while let Some(finished) = self.poll() {
-                finished.result?;
-            }
-        }
-        panic!("cargo should answer for {}", path.display());
-    }
-
     /// Return whether a resolution is still running.
     ///
     /// Returns `true` while [`Self::poll`] has at least one more resolution to
@@ -316,7 +294,8 @@ impl ResolverThread {
     /// Wait for the next message, however long it takes.
     #[allow(
         clippy::disallowed_methods,
-        reason = "this is the resolver thread, which exists to wait, and `Stop` always wakes it"
+        reason = "runs on the resolver thread, never the editor thread, and has nothing to do \
+                  until a message arrives; the editor ends it by sending `Stop`"
     )]
     fn next_message(&self) -> ResolverMessage {
         // This thread holds a sender itself, so the mailbox never closes.
@@ -399,7 +378,8 @@ fn spawn_output_reader(
         let stdout = read_to_end(stdout);
         #[allow(
             clippy::disallowed_methods,
-            reason = "this thread only reads Cargo's output, and nothing waits for it to end"
+            reason = "runs on the thread that reads Cargo's standard output, never the editor \
+                      thread, and no other thread waits for that thread to end"
         )]
         let stderr = stderr_reader.join().unwrap_or_default();
         // The resolver thread is gone when the editor quit meanwhile.
@@ -417,77 +397,98 @@ fn read_to_end(pipe: Option<impl Read>) -> Vec<u8> {
     bytes
 }
 
-/// Resolver thread played by a test, which decides when and what Cargo answers.
 #[cfg(test)]
-pub(crate) struct ScriptedCargo {
-    /// Requests the resolver sent.
-    messages: Receiver<ResolverMessage>,
-    /// Channel that carries the scripted answers.
-    answers: Sender<CargoAnswer>,
-}
-
-#[cfg(test)]
-impl ScriptedCargo {
-    /// Create a resolver together with the script that answers for its thread.
-    pub(crate) fn new() -> (WorkspaceResolver, Self) {
-        let (mailbox, messages) = mpsc::channel();
-        let (answer_sender, answers) = mpsc::channel();
-        let resolver = WorkspaceResolver {
-            known: HashMap::new(),
-            running: HashMap::new(),
-            mailbox,
-            answers,
-        };
-        let script = Self {
-            messages,
-            answers: answer_sender,
-        };
-        (resolver, script)
-    }
-
-    /// Return the manifests requested since the last call.
-    pub(crate) fn requested_manifests(&self) -> Vec<PathBuf> {
-        self.messages
-            .try_iter()
-            .filter_map(|message| match message {
-                ResolverMessage::Resolve { manifest_path } => Some(manifest_path),
-                ResolverMessage::CargoOutput { .. } | ResolverMessage::Stop => None,
-            })
-            .collect()
-    }
-
-    /// Answer that the directory of `manifest_path` is the workspace root.
-    pub(crate) fn succeed(&self, manifest_path: &Path) {
-        self.answer(
-            manifest_path,
-            rust::workspace_beside_manifest(manifest_path),
-        );
-    }
-
-    /// Answer that `cargo metadata` failed with `message`.
-    pub(crate) fn fail(&self, manifest_path: &Path, message: &str) {
-        self.answer(
-            manifest_path,
-            Err(WorkspaceError::cargo_metadata(manifest_path, message)),
-        );
-    }
-
-    /// Send one answer to the resolver.
-    fn answer(&self, manifest_path: &Path, result: Result<ProjectWorkspace, WorkspaceError>) {
-        self.answers
-            .send(CargoAnswer {
-                manifest_path: manifest_path.to_path_buf(),
-                result,
-            })
-            .expect("the resolver should still listen");
-    }
-}
-
-#[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::lsp::server::RUST_ANALYZER;
     use test_utils::TempTree;
+
+    /// Resolver thread played by a test, which decides when and what Cargo answers.
+    pub(crate) struct ScriptedCargo {
+        /// Requests the resolver sent.
+        messages: Receiver<ResolverMessage>,
+        /// Channel that carries the scripted answers.
+        answers: Sender<CargoAnswer>,
+    }
+
+    impl ScriptedCargo {
+        /// Create a resolver together with the script that answers for its thread.
+        pub(crate) fn new() -> (WorkspaceResolver, Self) {
+            let (mailbox, messages) = mpsc::channel();
+            let (answer_sender, answers) = mpsc::channel();
+            let resolver = WorkspaceResolver {
+                known: HashMap::new(),
+                running: HashMap::new(),
+                mailbox,
+                answers,
+            };
+            let script = Self {
+                messages,
+                answers: answer_sender,
+            };
+            (resolver, script)
+        }
+
+        /// Return the manifests requested since the last call.
+        pub(crate) fn requested_manifests(&self) -> Vec<PathBuf> {
+            self.messages
+                .try_iter()
+                .filter_map(|message| match message {
+                    ResolverMessage::Resolve { manifest_path } => Some(manifest_path),
+                    ResolverMessage::CargoOutput { .. } | ResolverMessage::Stop => None,
+                })
+                .collect()
+        }
+
+        /// Answer that the directory of `manifest_path` is the workspace root.
+        pub(crate) fn succeed(&self, manifest_path: &Path) {
+            self.answer(
+                manifest_path,
+                rust::workspace_beside_manifest(manifest_path),
+            );
+        }
+
+        /// Answer that `cargo metadata` failed with `message`.
+        pub(crate) fn fail(&self, manifest_path: &Path, message: &str) {
+            self.answer(
+                manifest_path,
+                Err(WorkspaceError::cargo_metadata(manifest_path, message)),
+            );
+        }
+
+        /// Send one answer to the resolver.
+        fn answer(&self, manifest_path: &Path, result: Result<ProjectWorkspace, WorkspaceError>) {
+            self.answers
+                .send(CargoAnswer {
+                    manifest_path: manifest_path.to_path_buf(),
+                    result,
+                })
+                .expect("the resolver should still listen");
+        }
+    }
+
+    impl WorkspaceResolver {
+        /// Return the workspace of `path` for `server`, waiting for Cargo when it is needed.
+        pub(crate) fn wait_for_workspace(
+            &mut self,
+            path: &Path,
+            server: &'static LspServerDescriptor,
+        ) -> Result<ProjectWorkspace, WorkspaceError> {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                match self.resolve(path, server)? {
+                    WorkspaceLookup::Ready(workspace) => return Ok(workspace),
+                    WorkspaceLookup::Pending { .. } => {}
+                }
+                thread::sleep(Duration::from_millis(5));
+                // A failure is reported once here and would start over when asked again.
+                while let Some(finished) = self.poll() {
+                    finished.result?;
+                }
+            }
+            panic!("cargo should answer for {}", path.display());
+        }
+    }
 
     /// Cargo project with a source file, for a resolver that a script answers.
     struct Project {

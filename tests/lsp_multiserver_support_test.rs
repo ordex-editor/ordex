@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "macos", expect(dead_code))]
-// Test fixtures wait for short helper commands, with no event loop to stall.
-#![allow(clippy::disallowed_methods)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test threads wait for short helper commands, and no editor runs on those threads"
+)]
 
 use std::path::Path;
 use std::process::Command;

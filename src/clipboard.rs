@@ -418,7 +418,7 @@ impl ClipboardBackend {
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
-    reason = "test fixtures wait for helpers they control, with no event loop to stall"
+    reason = "test threads wait for helpers they control, and no editor runs on those threads"
 )]
 mod tests {
     use super::*;

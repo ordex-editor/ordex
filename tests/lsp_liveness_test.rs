@@ -5,8 +5,10 @@
 //! then stops draining its stdin must therefore cost nothing but language
 //! features: the buffer stays editable and the screen stays live.
 
-// Test fixtures wait for short helper commands, with no event loop to stall.
-#![allow(clippy::disallowed_methods)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test threads wait for short helper commands, and no editor runs on those threads"
+)]
 
 use std::path::Path;
 use std::process::Command;

@@ -365,7 +365,8 @@ fn run_event_loop(
                 // screen, so idling here until a key arrives is the whole point.
                 #[allow(
                     clippy::disallowed_methods,
-                    reason = "the editor is idle: no pending frame and no background work"
+                    reason = "the editor thread waits here for the next key, and only while it has \
+                              no frame to paint and no background work to poll"
                 )]
                 tui::Terminal::read_input_event().map(Some)
             };

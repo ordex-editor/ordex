@@ -865,8 +865,8 @@ fn find_comment_match(
 
 #[cfg(test)]
 mod tests {
-    use super::super::EditorState;
     use crate::cursor::Cursor;
+    use crate::editor_state::EditorState;
     use crate::mode::Mode;
     use crate::text_buffer::TextBuffer;
 
