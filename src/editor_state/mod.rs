@@ -6288,15 +6288,31 @@ impl EditorState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app;
     use crate::lsp::protocol::{LspSignatureHelp, LspSignatureInformation};
+    use std::cell::Cell;
     use std::fs;
     use std::thread;
     use test_utils::{
         CurrentDirectoryGuard, EnvVarGuard, TempFile, TempTree, lock_process_environment,
     };
+
+    thread_local! {
+        /// Canonical path lookups made by the current test.
+        static PATH_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Record one canonical path lookup, which costs a system call per directory.
+    pub(crate) fn count_path_lookup() {
+        PATH_LOOKUPS.set(PATH_LOOKUPS.get() + 1);
+    }
+
+    /// Return how many canonical path lookups happened since the last call.
+    pub(crate) fn take_path_lookups() -> usize {
+        PATH_LOOKUPS.replace(0)
+    }
 
     fn create_editor_with_content(content: &str) -> EditorState {
         let mut editor = EditorState::new(24);

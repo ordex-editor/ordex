@@ -42,6 +42,8 @@ pub(super) fn absolute_lookup_path(path: &Path) -> Option<PathBuf> {
 
 /// Normalize one path for canonical lookup consumers.
 pub(super) fn normalize_lookup_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    crate::editor_state::tests::count_path_lookup();
     let absolute = absolute_lookup_path(path)?;
     Some(absolute.canonicalize().unwrap_or(absolute))
 }

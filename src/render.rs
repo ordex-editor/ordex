@@ -7656,4 +7656,71 @@ mod tests {
             "undercurl must not appear for a plain search match with no diagnostic"
         );
     }
+
+    /// Count the canonical path lookups of one full frame that shows `line_count` lines.
+    fn path_lookups_per_frame(line_count: usize, prepare: fn(&mut EditorState)) -> usize {
+        let size = TerminalSize {
+            width: 100,
+            height: 40,
+        };
+        let mut editor = EditorState::new(size.content_height());
+        *editor.buffer_mut() =
+            TextBuffer::from_str(&"let value = compute(1); // note\n".repeat(line_count));
+        editor.set_startup_path("/tmp/render_path_lookups.rs");
+        prepare(&mut editor);
+        crate::editor_state::tests::take_path_lookups();
+        let _ = compose_editor_frame(&mut editor, size, &mut false);
+        crate::editor_state::tests::take_path_lookups()
+    }
+
+    /// Require that drawing more rows does not look up more paths.
+    fn assert_path_lookups_do_not_grow(prepare: fn(&mut EditorState)) {
+        let one_line = path_lookups_per_frame(1, prepare);
+        let full_screen = path_lookups_per_frame(100, prepare);
+        assert_eq!(
+            one_line, full_screen,
+            "path lookups grow with the drawn text"
+        );
+        assert!(full_screen <= 4, "{full_screen} path lookups in one frame");
+    }
+
+    /// Verify that a highlighted frame looks up paths a fixed number of times.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_highlighted_text() {
+        assert_path_lookups_do_not_grow(|_| {});
+    }
+
+    /// Verify that a Visual selection does not add path lookups per character.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_visual_selection() {
+        assert_path_lookups_do_not_grow(|editor| {
+            for character in "VG".chars() {
+                editor.handle_key(Key::Char(character));
+            }
+        });
+    }
+
+    /// Verify that visible diagnostics do not add path lookups per character.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_diagnostics() {
+        assert_path_lookups_do_not_grow(|editor| {
+            let diagnostics = (0..30)
+                .map(|line| (line, 4, 9, LspDiagnosticSeverity::Warning, "unused"))
+                .collect();
+            apply_render_test_diagnostics(editor, "/tmp/render_path_lookups.rs", diagnostics);
+        });
+    }
+
+    /// Verify that settings which style plain text do not add path lookups per character.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_line_settings() {
+        assert_path_lookups_do_not_grow(|editor| {
+            editor.set_startup_path("/tmp/render_path_lookups.txt");
+            editor.apply_config(&crate::config::ConfigSettings {
+                long_line_column: Some(20),
+                relative_line_numbers: Some(true),
+                ..Default::default()
+            });
+        });
+    }
 }
