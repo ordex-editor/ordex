@@ -1564,6 +1564,19 @@ pub(crate) fn render_editor(
     size: TerminalSize,
     cursor_hidden_by_overlay: &mut bool,
 ) -> io::Result<()> {
+    term.write_batch(&compose_editor_frame(
+        editor,
+        size,
+        cursor_hidden_by_overlay,
+    ))
+}
+
+/// Build the terminal output of one full frame.
+fn compose_editor_frame(
+    editor: &mut EditorState,
+    size: TerminalSize,
+    cursor_hidden_by_overlay: &mut bool,
+) -> tui::TerminalBatch {
     let mut batch = tui::TerminalBatch::new();
     batch.set_window_title(&terminal_window_title(editor));
     let cursor_shape = editor.cursor_shape();
@@ -1702,7 +1715,7 @@ pub(crate) fn render_editor(
         }
         batch.goto(cursor_x, cursor_y);
     }
-    term.write_batch(&batch)
+    batch
 }
 
 /// Render the bottom-right LSP progress overlay and return its covered area.
