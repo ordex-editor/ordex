@@ -60,6 +60,7 @@ use crate::visible_whitespace::VisibleWhitespace;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use termion::event::Key;
@@ -103,10 +104,11 @@ use lookup::{
     ActiveSignatureHelpLookup, LookupTokenSource,
 };
 use macros::{MacroState, PendingMacro};
-pub(crate) use matching::VisibleMatchRole;
+pub(crate) use matching::{MatchColumns, VisibleMatchRole};
 use operator::{ExecutedOperatorCommand, OperatorKind, PendingOperator, TextObjectPrefix};
 use prompt_history::{PromptHistory, PromptHistoryKind, PromptHistoryScope};
 use registers::PendingRegister;
+pub(crate) use search_highlighting::SearchHighlightSpan;
 
 const DEFAULT_INDENT_WIDTH: usize = 4;
 const DEFAULT_TAB_WIDTH: usize = 8;
@@ -515,15 +517,13 @@ impl BlockSelection {
         self.end_line.saturating_sub(self.start_line) + 1
     }
 
-    /// Return whether this block highlights `column` on `line_idx`.
+    /// Return the real characters of `line_idx` inside this block, or `None` for lines outside it.
     ///
-    /// Returns `true` when the logical cell falls inside the block and maps to a
-    /// real buffer character on that line, and `false` for lines or columns
-    /// outside the block bounds or beyond the line end.
-    fn contains_cell(self, buffer: &TextBuffer, line_idx: usize, column: usize) -> bool {
-        (self.start_line..=self.end_line).contains(&line_idx)
-            && (self.left_column..=self.right_column).contains(&column)
-            && column < buffer.line_len(line_idx)
+    /// The columns are empty when the line ends before the block starts.
+    fn columns_on_line(self, buffer: &TextBuffer, line_idx: usize) -> Option<Range<usize>> {
+        (self.start_line..=self.end_line)
+            .contains(&line_idx)
+            .then(|| self.left_column..(self.right_column + 1).min(buffer.line_len(line_idx)))
     }
 
     /// Return the concrete character ranges selected on each touched line.
@@ -589,18 +589,23 @@ enum VisualSelection {
 }
 
 impl VisualSelection {
-    /// Return whether this selection highlights `column` on `line_idx`.
-    ///
-    /// Returns `true` when the given logical cell belongs to this selection and
-    /// `false` when it falls outside the selected region.
-    fn contains_cell(self, buffer: &TextBuffer, line_idx: usize, column: usize) -> bool {
-        match self {
+    /// Return the columns of `line_idx` that this selection highlights, if any.
+    fn columns_on_line(self, buffer: &TextBuffer, line_idx: usize) -> Option<Range<usize>> {
+        let columns = match self {
             Self::Character(selection) | Self::Line(selection) => {
-                let char_idx = buffer.line_to_char(line_idx) + column;
-                (selection.start..selection.end).contains(&char_idx)
+                let line_start = buffer.line_to_char(line_idx);
+                let line_end = if line_idx + 1 < buffer.lines_count() {
+                    buffer.line_to_char(line_idx + 1)
+                } else {
+                    buffer.chars_count()
+                };
+                // Limit the selection to this line, then count from the start of the line.
+                selection.start.max(line_start) - line_start
+                    ..selection.end.clamp(line_start, line_end) - line_start
             }
-            Self::Block(selection) => selection.contains_cell(buffer, line_idx, column),
-        }
+            Self::Block(selection) => selection.columns_on_line(buffer, line_idx)?,
+        };
+        (!columns.is_empty()).then_some(columns)
     }
 }
 
@@ -14787,11 +14792,58 @@ fn nested() {
 
         assert_eq!(editor.mode, Mode::Visual(VisualKind::Block));
         assert_eq!(editor.selection_range(), None);
-        assert!(editor.selection_contains_cell(0, 1));
-        assert!(editor.selection_contains_cell(0, 2));
-        assert!(!editor.selection_contains_cell(1, 1));
-        assert!(editor.selection_contains_cell(2, 1));
-        assert!(editor.selection_contains_cell(2, 2));
+        assert_eq!(editor.selection_columns_on_line(0), Some(1..3));
+        assert_eq!(editor.selection_columns_on_line(1), None);
+        assert_eq!(editor.selection_columns_on_line(2), Some(1..3));
+    }
+
+    /// Verify the selected columns of every line agree with the selection as a whole.
+    #[test]
+    fn test_selection_columns_match_the_selected_characters() {
+        let content = "abcd\n\na\nabcdef\n\nxyz";
+        for start_line in 0..6 {
+            for keys in ["v", "vj", "vjl", "vjjl", "vk", "vkkl", "V", "Vj", "Vkk"] {
+                let mut editor = create_editor_with_content(content);
+                let start_column = 1.min(editor.buffer.line_len(start_line).saturating_sub(1));
+                editor.cursor = Cursor::new(start_line, start_column);
+                for character in keys.chars() {
+                    editor.handle_key(Key::Char(character));
+                }
+                let (start, end) = editor.selection_range().expect("active selection");
+
+                // Rebuild the selection from its lines, line breaks included.
+                let selected = (0..editor.buffer.lines_count())
+                    .filter_map(|line| {
+                        let line_start = editor.buffer.line_to_char(line);
+                        let columns = editor.selection_columns_on_line(line)?;
+                        assert!(!columns.is_empty(), "{keys} from line {start_line}");
+                        Some(columns.map(move |column| line_start + column))
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    selected,
+                    (start..end).collect::<Vec<_>>(),
+                    "{keys} from line {start_line}"
+                );
+            }
+        }
+    }
+
+    /// Verify a block selection takes only real characters, and skips lines that are too short.
+    #[test]
+    fn test_selection_columns_of_a_block_stop_at_each_line_end() {
+        let mut editor = create_editor_with_content("abcd\n\na\nabcdef\nxyz");
+        editor.cursor = Cursor::new(0, 1);
+        editor.handle_key(Key::Ctrl('v'));
+        for character in "jjjll".chars() {
+            editor.handle_key(Key::Char(character));
+        }
+
+        let columns = (0..5)
+            .map(|line| editor.selection_columns_on_line(line))
+            .collect::<Vec<_>>();
+        assert_eq!(columns, [Some(1..4), None, None, Some(1..4), None]);
     }
 
     #[test]
@@ -15016,10 +15068,9 @@ fn nested() {
         editor.handle_key(Key::Char('v'));
 
         assert_eq!(editor.mode, Mode::Visual(VisualKind::Block));
-        assert!(editor.selection_contains_cell(0, 1));
-        assert!(editor.selection_contains_cell(0, 2));
-        assert!(!editor.selection_contains_cell(1, 1));
-        assert!(editor.selection_contains_cell(2, 1));
+        assert_eq!(editor.selection_columns_on_line(0), Some(1..3));
+        assert_eq!(editor.selection_columns_on_line(1), None);
+        assert_eq!(editor.selection_columns_on_line(2), Some(1..3));
     }
 
     #[test]

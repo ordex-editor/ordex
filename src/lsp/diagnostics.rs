@@ -165,17 +165,16 @@ impl LspFileDiagnostics {
             .min()
     }
 
-    /// Return the most severe diagnostic covering `line` and `character`, if any.
-    pub(crate) fn severity_at_position(
-        &self,
-        line: usize,
-        character: usize,
-    ) -> Option<LspDiagnosticSeverity> {
-        self.diagnostics
+    /// Return the diagnostics whose range includes a part of `line`.
+    pub(crate) fn on_line(&self, line: usize) -> LineDiagnostics<'_> {
+        let diagnostics = self
+            .diagnostics
             .iter()
-            .filter(|diagnostic| diagnostic.covers_position(line, character))
-            .map(|diagnostic| diagnostic.severity)
-            .min()
+            .filter(|diagnostic| {
+                (diagnostic.range.start.line..=diagnostic.range.end.line).contains(&line)
+            })
+            .collect();
+        LineDiagnostics { line, diagnostics }
     }
 
     /// Return the next diagnostic index after `line` and `character`, if any.
@@ -199,6 +198,34 @@ impl LspFileDiagnostics {
                         && diagnostic.range.start.character < character)
             })
             .map(|(index, _)| index)
+    }
+}
+
+/// The diagnostics that touch one line, so that asking about its cells skips all the others.
+#[derive(Debug, Default)]
+pub(crate) struct LineDiagnostics<'a> {
+    /// Zero-based line that the diagnostics touch.
+    line: usize,
+    /// Diagnostics that start on, end on or span the line.
+    diagnostics: Vec<&'a LspDiagnostic>,
+}
+
+impl LineDiagnostics<'_> {
+    /// Return whether no diagnostic touches the line.
+    ///
+    /// Returns `true` when every cell of the line is free of diagnostics, and
+    /// `false` when at least one diagnostic touches the line.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
+
+    /// Return the most severe diagnostic covering `character` on the line, if any.
+    pub(crate) fn severity_at(&self, character: usize) -> Option<LspDiagnosticSeverity> {
+        self.diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.covers_position(self.line, character))
+            .map(|diagnostic| diagnostic.severity)
+            .min()
     }
 }
 
@@ -271,15 +298,41 @@ mod tests {
             diagnostics.line_severity(1),
             Some(LspDiagnosticSeverity::Error)
         );
-        assert_eq!(
-            diagnostics.severity_at_position(1, 5),
-            Some(LspDiagnosticSeverity::Error)
+        let line = diagnostics.on_line(1);
+        assert_eq!(line.severity_at(5), Some(LspDiagnosticSeverity::Error));
+        assert_eq!(line.severity_at(8), Some(LspDiagnosticSeverity::Warning));
+        assert_eq!(line.severity_at(12), None);
+        assert!(diagnostics.on_line(0).is_empty());
+    }
+
+    /// Verify a diagnostic that spans several lines covers the right cells of each of them.
+    #[test]
+    fn test_line_diagnostics_cover_every_line_of_a_multi_line_range() {
+        let mut spanning = diagnostic(1, 4, 2, LspDiagnosticSeverity::Warning);
+        spanning.range.end.line = 3;
+        let diagnostics = LspFileDiagnostics::new(
+            PathBuf::from("/tmp/main.rs"),
+            None,
+            vec![spanning, diagnostic(3, 1, 5, LspDiagnosticSeverity::Error)],
         );
-        assert_eq!(
-            diagnostics.severity_at_position(1, 8),
-            Some(LspDiagnosticSeverity::Warning)
-        );
-        assert_eq!(diagnostics.severity_at_position(1, 12), None);
+
+        // Build one text row per line, with the initial of the severity of each cell.
+        let covered = |line: usize| -> String {
+            let line = diagnostics.on_line(line);
+            (0..6)
+                .map(|character| match line.severity_at(character) {
+                    Some(LspDiagnosticSeverity::Error) => 'E',
+                    Some(LspDiagnosticSeverity::Warning) => 'W',
+                    Some(LspDiagnosticSeverity::Information | LspDiagnosticSeverity::Hint)
+                    | None => '.',
+                })
+                .collect()
+        };
+        assert_eq!(covered(0), "......");
+        assert_eq!(covered(1), "....WW");
+        assert_eq!(covered(2), "WWWWWW");
+        assert_eq!(covered(3), "WEEEE.");
+        assert_eq!(covered(4), "......");
     }
 
     /// Verify next and previous navigation use the sorted diagnostic order.

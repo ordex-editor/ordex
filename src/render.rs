@@ -17,9 +17,12 @@ use crate::soft_wrap;
 use crate::themes::ThemeStyle;
 use crate::tui;
 use crate::visible_whitespace::VisibleWhitespace;
+use row_styles::RowStyles;
 use std::borrow::Cow;
 use std::io;
 use std::path::Path;
+
+mod row_styles;
 
 const MIN_GUTTER_DIGITS: usize = 3;
 const GUTTER_MARKER_WIDTH: usize = 1;
@@ -883,87 +886,26 @@ fn render_row_content<'a>(
         return Cow::Borrowed(&row.content);
     };
 
-    let has_selection = editor.selection_range().is_some()
-        || matches!(editor.mode(), mode::Mode::Visual(mode::VisualKind::Block));
-    let syntax_spans = editor.render_syntax_spans_for_line(line_idx);
     let current_line = screen_row_is_current_line(editor, row);
-    if !has_selection
-        && editor.long_line_column().is_none()
-        && syntax_spans.is_empty()
-        && !editor.line_has_visible_match(line_idx)
-        && !editor.line_has_visible_search_match(line_idx)
-        && !editor.line_has_visible_substitute_preview_match(line_idx)
-        && diagnostics
-            .and_then(|diagnostics| diagnostics.line_severity(line_idx))
-            .is_none()
-    {
+    let mut styles = RowStyles::new(editor, diagnostics, line_idx, current_line);
+    if styles.is_plain() {
         return render_plain_row_content(editor, &row.content, current_line);
     }
 
-    let line_start = editor.render_buffer().line_to_char(line_idx);
     let row_start = screen_row_start_column(editor, row, content_width);
     let line_text = editor.render_buffer().line_for_display(line_idx);
     let mut rendered = String::new();
     let mut active_style = None;
-    let mut span_idx = 0;
-    let search_spans = editor.visible_search_match_spans(line_idx);
-    let mut search_span_idx = 0;
-    let preview_spans = editor.visible_substitute_preview_spans(line_idx);
-    let mut preview_span_idx = 0;
     let theme = editor.theme();
     let color_capability = editor.color_capability();
-    let long_line_column = editor.long_line_column();
+    let selected_empty_row = row.content.is_empty() && styles.selects(0);
 
-    // Keep styling logic in one closure so both column-mapping paths update
-    // syntax/search/diagnostic overlays exactly the same way.
+    // Both column-mapping paths below style their cells through this closure.
     let mut push_rendered_char = |column: usize, display_column: usize, ch: char| {
-        let char_idx = line_start + column;
-        let selected = editor.selection_contains_cell(line_idx, column);
-        let match_role = editor.visible_match_role(char_idx);
-        let diagnostic_severity =
-            diagnostics.and_then(|diagnostics| diagnostics.severity_at_position(line_idx, column));
-        let long_line_overflow =
-            long_line_column.is_some_and(|limit| display_column.saturating_add(1) > limit);
-        while span_idx < syntax_spans.len() && syntax_spans[span_idx].end_col <= column {
-            span_idx += 1;
-        }
-        // Visible search spans are stored in ascending column order, so once a
-        // span ends at or before this column it cannot affect later cells.
-        while search_span_idx < search_spans.len()
-            && search_spans[search_span_idx].end_col <= column
-        {
-            search_span_idx += 1;
-        }
-        while preview_span_idx < preview_spans.len()
-            && preview_spans[preview_span_idx].end_col <= column
-        {
-            preview_span_idx += 1;
-        }
-        let syntax_span = syntax_spans
-            .get(span_idx)
-            .filter(|span| span.covers(column));
-        let search_match = search_spans
-            .get(search_span_idx)
-            .is_some_and(|span| span.covers(column))
-            || preview_spans
-                .get(preview_span_idx)
-                .is_some_and(|span| span.covers(column));
-        let style = tui::CellStyle::from_syntax(
-            syntax_span.map(|span| span.class),
-            syntax_span.and_then(|span| span.modifier),
-            selected,
-            current_line,
-            tui::CellDecorations::new(
-                match_role,
-                search_match,
-                long_line_overflow,
-                diagnostic_severity,
-            ),
-        );
         tui::push_styled_char(
             &mut rendered,
             &mut active_style,
-            style,
+            styles.style_at(column, display_column),
             theme,
             color_capability,
             ch,
@@ -1004,7 +946,7 @@ fn render_row_content<'a>(
     // When the line is empty the character loop above produces no iterations and
     // emits nothing. A selected empty line must still show one highlighted space
     // so the selection background is visible even with no printable content.
-    if row.content.is_empty() && editor.selection_contains_cell(line_idx, 0) {
+    if selected_empty_row {
         let style = tui::CellStyle::from_syntax(
             None,
             None,
@@ -7629,6 +7571,48 @@ mod tests {
             rendered.contains(&ansi256_fg_escape(warning_fg)),
             "diagnostic foreground must be applied when no search match is active"
         );
+    }
+
+    /// Verify a plain row in the middle of a multi-line diagnostic is underlined like the first.
+    #[test]
+    fn test_multi_line_diagnostic_underlines_its_later_rows() {
+        let mut editor = EditorState::new(24);
+        *editor.buffer_mut() = TextBuffer::from_str("first\nsecond\nthird");
+        editor.set_startup_path("/tmp/multi_line_diagnostic.txt");
+        editor.apply_lsp_file_diagnostics(LspFileDiagnostics::new(
+            PathBuf::from("/tmp/multi_line_diagnostic.txt"),
+            Some(0),
+            vec![LspDiagnostic {
+                range: crate::lsp::protocol::LspRange {
+                    start: crate::lsp::protocol::LspPosition {
+                        line: 0,
+                        character: 2,
+                    },
+                    end: crate::lsp::protocol::LspPosition {
+                        line: 1,
+                        character: 3,
+                    },
+                },
+                severity: LspDiagnosticSeverity::Warning,
+                message: "too long".to_string(),
+                source: None,
+                code: None,
+            }],
+        ));
+
+        let underlined = ["first", "second", "third"]
+            .iter()
+            .enumerate()
+            .map(|(line, content)| {
+                let row = ScreenRow {
+                    line_idx: Some(line),
+                    row_offset: 0,
+                    content: content.to_string(),
+                };
+                rendered_row(&editor, &row, 40).contains("\u{1b}[4:3m")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(underlined, [true, true, false]);
     }
 
     #[test]

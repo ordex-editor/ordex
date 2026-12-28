@@ -1913,13 +1913,12 @@ impl EditorState {
         }
     }
 
-    /// Return whether the active Visual selection highlights `column` on `line_idx`.
+    /// Return the columns of `line_idx` that the active Visual selection highlights, if any.
     ///
-    /// Returns `true` when the logical cell belongs to the active selection and
-    /// `false` when Visual mode is inactive or that cell is outside the selection.
-    pub(crate) fn selection_contains_cell(&self, line_idx: usize, column: usize) -> bool {
-        self.visual_selection()
-            .is_some_and(|selection| selection.contains_cell(&self.buffer, line_idx, column))
+    /// The columns include the line break when it is selected, so an empty line can be selected.
+    pub(crate) fn selection_columns_on_line(&self, line_idx: usize) -> Option<Range<usize>> {
+        self.visual_selection()?
+            .columns_on_line(&self.buffer, line_idx)
     }
 
     /// Repeat the last find motion up to `count` times, stopping at first no-op.
