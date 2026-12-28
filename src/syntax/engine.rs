@@ -2722,6 +2722,53 @@ mod tests {
         );
     }
 
+    /// Replace the characters `start..end` with `text`, in the order in which the editor does it.
+    fn replace_text(
+        engine: &mut SyntaxEngine,
+        buffer: &mut TextBuffer,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) {
+        let start_line = buffer.char_to_line(start);
+        let old_end_line = buffer.char_to_line(end);
+        let old_exit_mode = engine.exit_mode_for_range(buffer, start_line, old_end_line);
+        buffer.remove(start, end);
+        buffer.insert(start, text);
+
+        // The engine still describes the old text while the editor asks for the new exit mode.
+        let new_end_line = buffer.char_to_line(start + text.chars().count());
+        let new_exit_mode = engine.exit_mode_for_range(buffer, start_line, new_end_line);
+        engine.apply_edit(BufferEdit {
+            start_line,
+            old_end_line,
+            new_end_line,
+            may_change_later_line_state: old_exit_mode != new_exit_mode,
+        });
+    }
+
+    /// Verify that typing a string in a long document lexes only lines near the screen.
+    #[test]
+    fn test_typing_a_string_lexes_only_near_the_screen() {
+        let mut buffer = TextBuffer::from_str(&repeated_rust_lines(20_000));
+        let mut engine = SyntaxEngine::new();
+        engine.open_document(Some(Path::new("sample.rs")), &buffer);
+        engine.prepare_visible_lines(&buffer, 100, 150);
+        for (column, text) in ["\"", "a", "\""].into_iter().enumerate() {
+            engine.take_lines_replayed();
+            let position = buffer.line_to_char(120) + column;
+            replace_text(&mut engine, &mut buffer, position, position, text);
+            engine.prepare_visible_lines(&buffer, 100, 150);
+            let lexed = engine.take_lines_replayed();
+            assert!(lexed <= 256, "{lexed} lines lexed after typing {text}");
+        }
+
+        // The closed string leaves the text below in the state that it had before.
+        engine.prepare_visible_lines(&buffer, 19_900, 19_950);
+        let lexed = engine.take_lines_replayed();
+        assert!(lexed <= 512, "{lexed} lines lexed by the jump to the end");
+    }
+
     /// Verify that nested D block comments retain depth correctly.
     #[test]
     fn test_nested_d_comment_depth_is_preserved() {
