@@ -416,7 +416,7 @@ impl EditorState {
             )
     }
 
-    /// Compute exact syntax spans for one logical line from the nearest checkpoint.
+    /// Compute exact syntax spans for one logical line from the nearest saved lexer mode.
     #[cfg(test)]
     pub(crate) fn compute_syntax_spans_for_line(&self, line_index: usize) -> Vec<HighlightSpan> {
         self.syntax.compute_spans_for_line(&self.buffer, line_index)

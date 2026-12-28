@@ -3157,7 +3157,22 @@ impl EditorState {
             || self.pending_swap_refresh_at.is_some()
             || self.pending_lsp_sync_at.is_some()
             || self.has_named_file_paths()
+            || self.has_idle_syntax_work()
             || self.search_count.should_background_poll()
+    }
+
+    /// Return whether idle time should go to lines whose syntax an edit left unverified.
+    ///
+    /// Returns `true` while such lines remain. Returns `false` once there are none, and always in
+    /// Insert mode, where closing the string being typed soon proves the saved modes right.
+    pub(crate) fn has_idle_syntax_work(&self) -> bool {
+        !self.mode.is_insert() && self.syntax.has_unverified_lines()
+    }
+
+    /// Verify the syntax of a few of the lines that an edit left unverified.
+    pub(crate) fn verify_syntax_slice(&self) {
+        // Lexing this many lines takes a few milliseconds, which a key can wait for.
+        self.syntax.verify_slice(&self.buffer, 256);
     }
 
     /// Return whether file-picker scan or deferred filter work is currently active.
@@ -9465,8 +9480,8 @@ pub(crate) mod tests {
     /// Verify a CRLF insert keeps later lines highlighted against a full relex.
     ///
     /// Miscounting the inserted line breaks shifts every line-indexed syntax
-    /// checkpoint past the edit, so a later window resumes from a checkpoint
-    /// describing the wrong line and renders comment text as code.
+    /// mode saved past the edit, so a later window resumes from a mode that
+    /// belongs to another line and renders comment text as code.
     #[test]
     fn test_crlf_insert_keeps_scrolled_syntax_spans_exact() {
         let mut source = String::new();
@@ -9488,8 +9503,8 @@ pub(crate) mod tests {
         let insert_at = editor.buffer.line_to_char(2);
         editor.insert_buffer_text(insert_at, "let a = 1;\r\n");
 
-        // Reaching the end of the file clears the dirty frontier, so later
-        // windows resume from the spliced checkpoints instead of replaying.
+        // Reaching the end of the file verifies every saved mode, so the windows
+        // below resume from the moved modes instead of lexing from the edit.
         let line_count = editor.buffer.lines_count();
         editor
             .viewport
@@ -9526,7 +9541,7 @@ pub(crate) mod tests {
         editor.prepare_syntax_view(1);
 
         assert_eq!(editor.buffer.lines_count(), 1);
-        assert!(editor.syntax.document_state().checkpoint_count() >= 1);
+        assert!(!editor.syntax.has_unverified_lines());
         assert_eq!(editor.syntax.document_state().span_window_line_count(), 1);
         assert!(
             editor.syntax_spans_for_line(0).iter().any(|span| {
