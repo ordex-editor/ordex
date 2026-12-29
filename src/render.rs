@@ -7228,7 +7228,7 @@ pub(crate) mod tests {
             editor.prepare_syntax_view(content_height);
         }
 
-        // Comparing every visible logical line catches stale checkpoint reuse
+        // Comparing every visible logical line catches a stale saved lexer mode
         // anywhere in the viewport instead of only on the known comment row.
         let layout = prepare_viewport_for_render(&mut editor, size);
         let screen_rows = build_screen_rows(&editor, content_height, layout.content_width);

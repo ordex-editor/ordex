@@ -307,7 +307,7 @@ fn bracket_column_is_code(spans: &[HighlightSpan], column: usize) -> bool {
 /// The search inspects raw text only, so it costs no lexing: it accepts the
 /// first line whose content begins in column zero with something other than a
 /// closing delimiter. The result is a starting hint that bounds how far a
-/// bracket replay must run; callers still resume from an exact checkpoint, so a
+/// bracket replay must run; callers still resume from a verified mode, so a
 /// hint that turns out to sit inside a string or comment costs only extra
 /// scanning rather than a wrong answer. Falls back to line zero.
 fn nearest_top_level_candidate(buffer: &TextBuffer, line_index: usize) -> usize {
@@ -2473,7 +2473,7 @@ mod tests {
         let mut source = String::from("/* open comment\n");
 
         // The regression only shows up after the prepared window moves far enough
-        // to rebuild from sparse checkpoints rather than the initial viewport.
+        // to rebuild from a saved lexer mode rather than the initial viewport.
         for _ in 0..199 {
             source.push_str("comment body\n");
         }
