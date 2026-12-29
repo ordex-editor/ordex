@@ -4175,6 +4175,48 @@ mod tests {
         );
     }
 
+    /// Confirm a rename covers the files that a loading workspace does not know about yet.
+    #[test]
+    fn test_lookup_rename_waits_for_a_slow_workspace_to_finish_loading() {
+        let lock = lock_process_environment();
+        let tree = temp_workspace();
+        let log_path = tree.path().join("rename.log");
+        write_fake_rust_analyzer(
+            &tree,
+            &FakeRustAnalyzerConfig::cold_workspace_definition(&log_path, 1_500),
+        );
+        let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
+        let main_rs = tree.path().join("src/main.rs");
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
+        let request = RenameLookupRequest {
+            document: DocumentSyncRequest {
+                file_path: main_rs.clone(),
+                version: 1,
+                text: Rope::from_str("fn main() {}\n"),
+                changes: Vec::new(),
+            },
+            force_full_sync: false,
+            position: LspPosition {
+                line: 0,
+                character: 3,
+            },
+            new_name: "start".to_string(),
+        };
+
+        let edit = on_worker(&session, move |client| client.lookup_rename(&request))
+            .expect("rename lookup")
+            .expect("rename should return edits");
+
+        // Applying the early answer would rename the symbol in only one of its files.
+        let mut paths = edit
+            .document_edits
+            .into_iter()
+            .map(|document| document.path)
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, vec![tree.path().join("src/lib.rs"), main_rs]);
+    }
+
     /// Confirm stale skipped syncs do not issue a second diagnostics pull.
     #[test]
     fn test_sync_document_skips_diagnostics_for_stale_version() {
