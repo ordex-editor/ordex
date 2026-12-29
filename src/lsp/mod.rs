@@ -15,7 +15,9 @@ pub(crate) mod test_servers;
 pub(crate) mod user_config;
 pub(crate) mod watched_files;
 
-pub(crate) use diagnostics::{LspDiagnostic, LspDiagnosticSeverity, LspFileDiagnostics};
+pub(crate) use diagnostics::{
+    LineDiagnostics, LspDiagnostic, LspDiagnosticSeverity, LspFileDiagnostics,
+};
 pub(crate) use manager::{
     CodeActionLookupOutcome, CodeActionLookupResult, CodeActionRequestSnapshot,
     CompletionLookupOutcome, CompletionLookupResult, CompletionRequestSnapshot,

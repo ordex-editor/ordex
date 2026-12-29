@@ -11,14 +11,18 @@ use crate::display_columns;
 use crate::editor_state::{
     DiagnosticCounts, EditorState, SequenceDiscoveryPopup, StatusMessageKind,
 };
+use crate::lsp::LspFileDiagnostics;
 use crate::mode;
 use crate::soft_wrap;
 use crate::themes::ThemeStyle;
 use crate::tui;
 use crate::visible_whitespace::VisibleWhitespace;
+use row_styles::RowStyles;
 use std::borrow::Cow;
 use std::io;
 use std::path::Path;
+
+mod row_styles;
 
 const MIN_GUTTER_DIGITS: usize = 3;
 const GUTTER_MARKER_WIDTH: usize = 1;
@@ -704,22 +708,26 @@ struct ScreenRowGutter {
 /// Format the gutter segments for one screen row.
 fn format_screen_row_gutter(
     editor: &EditorState,
+    diagnostics: Option<&LspFileDiagnostics>,
     row: &ScreenRow,
     gutter_digits: usize,
 ) -> ScreenRowGutter {
     match row.line_idx {
-        Some(line_idx) if row.row_offset == 0 => ScreenRowGutter {
-            marker: editor
-                .line_diagnostic_severity(line_idx)
-                .map(|_| DIAGNOSTIC_GUTTER_DOT)
-                .unwrap_or(' '),
-            marker_severity: editor.line_diagnostic_severity(line_idx),
-            number_text: format!(
-                "{:>width$} ",
-                editor.display_line_number(line_idx),
-                width = gutter_digits
-            ),
-        },
+        Some(line_idx) if row.row_offset == 0 => {
+            let marker_severity =
+                diagnostics.and_then(|diagnostics| diagnostics.line_severity(line_idx));
+            ScreenRowGutter {
+                marker: marker_severity
+                    .map(|_| DIAGNOSTIC_GUTTER_DOT)
+                    .unwrap_or(' '),
+                marker_severity,
+                number_text: format!(
+                    "{:>width$} ",
+                    editor.display_line_number(line_idx),
+                    width = gutter_digits
+                ),
+            }
+        }
         Some(_) => ScreenRowGutter {
             marker: ' ',
             marker_severity: None,
@@ -763,14 +771,15 @@ fn row_background_style(editor: &EditorState, row: &ScreenRow) -> ThemeStyle {
 fn render_screen_row(
     batch: &mut tui::TerminalBatch,
     editor: &EditorState,
+    diagnostics: Option<&LspFileDiagnostics>,
     layout: RenderLayout,
     screen_row: &ScreenRow,
     y: u16,
 ) {
     let theme = editor.theme();
     let color_capability = editor.color_capability();
-    let gutter = format_screen_row_gutter(editor, screen_row, layout.gutter_digits);
-    let content = render_row_content(editor, screen_row, layout.content_width);
+    let gutter = format_screen_row_gutter(editor, diagnostics, screen_row, layout.gutter_digits);
+    let content = render_row_content(editor, diagnostics, screen_row, layout.content_width);
     let number_style = screen_row
         .line_idx
         .map(|line_idx| theme.gutter_style(line_idx == editor.cursor_line()))
@@ -869,6 +878,7 @@ fn overflow_zone_start_offset(
 /// Apply selection highlighting to visible characters inside the active selection.
 fn render_row_content<'a>(
     editor: &EditorState,
+    diagnostics: Option<&LspFileDiagnostics>,
     row: &'a ScreenRow,
     content_width: usize,
 ) -> Cow<'a, str> {
@@ -876,84 +886,26 @@ fn render_row_content<'a>(
         return Cow::Borrowed(&row.content);
     };
 
-    let has_selection = editor.selection_range().is_some()
-        || matches!(editor.mode(), mode::Mode::Visual(mode::VisualKind::Block));
-    let syntax_spans = editor.render_syntax_spans_for_line(line_idx);
     let current_line = screen_row_is_current_line(editor, row);
-    if !has_selection
-        && editor.long_line_column().is_none()
-        && syntax_spans.is_empty()
-        && !editor.line_has_visible_match(line_idx)
-        && !editor.line_has_visible_search_match(line_idx)
-        && !editor.line_has_visible_substitute_preview_match(line_idx)
-        && editor.line_diagnostic_severity(line_idx).is_none()
-    {
+    let mut styles = RowStyles::new(editor, diagnostics, line_idx, current_line);
+    if styles.is_plain() {
         return render_plain_row_content(editor, &row.content, current_line);
     }
 
-    let line_start = editor.render_buffer().line_to_char(line_idx);
     let row_start = screen_row_start_column(editor, row, content_width);
     let line_text = editor.render_buffer().line_for_display(line_idx);
     let mut rendered = String::new();
     let mut active_style = None;
-    let mut span_idx = 0;
-    let search_spans = editor.visible_search_match_spans(line_idx);
-    let mut search_span_idx = 0;
-    let preview_spans = editor.visible_substitute_preview_spans(line_idx);
-    let mut preview_span_idx = 0;
     let theme = editor.theme();
     let color_capability = editor.color_capability();
-    let long_line_column = editor.long_line_column();
+    let selected_empty_row = row.content.is_empty() && styles.selects(0);
 
-    // Keep styling logic in one closure so both column-mapping paths update
-    // syntax/search/diagnostic overlays exactly the same way.
+    // Both column-mapping paths below style their cells through this closure.
     let mut push_rendered_char = |column: usize, display_column: usize, ch: char| {
-        let char_idx = line_start + column;
-        let selected = editor.selection_contains_cell(line_idx, column);
-        let match_role = editor.visible_match_role(char_idx);
-        let diagnostic_severity = editor.diagnostic_severity_at_position(line_idx, column);
-        let long_line_overflow =
-            long_line_column.is_some_and(|limit| display_column.saturating_add(1) > limit);
-        while span_idx < syntax_spans.len() && syntax_spans[span_idx].end_col <= column {
-            span_idx += 1;
-        }
-        // Visible search spans are stored in ascending column order, so once a
-        // span ends at or before this column it cannot affect later cells.
-        while search_span_idx < search_spans.len()
-            && search_spans[search_span_idx].end_col <= column
-        {
-            search_span_idx += 1;
-        }
-        while preview_span_idx < preview_spans.len()
-            && preview_spans[preview_span_idx].end_col <= column
-        {
-            preview_span_idx += 1;
-        }
-        let syntax_span = syntax_spans
-            .get(span_idx)
-            .filter(|span| span.covers(column));
-        let search_match = search_spans
-            .get(search_span_idx)
-            .is_some_and(|span| span.covers(column))
-            || preview_spans
-                .get(preview_span_idx)
-                .is_some_and(|span| span.covers(column));
-        let style = tui::CellStyle::from_syntax(
-            syntax_span.map(|span| span.class),
-            syntax_span.and_then(|span| span.modifier),
-            selected,
-            current_line,
-            tui::CellDecorations::new(
-                match_role,
-                search_match,
-                long_line_overflow,
-                diagnostic_severity,
-            ),
-        );
         tui::push_styled_char(
             &mut rendered,
             &mut active_style,
-            style,
+            styles.style_at(column, display_column),
             theme,
             color_capability,
             ch,
@@ -994,7 +946,7 @@ fn render_row_content<'a>(
     // When the line is empty the character loop above produces no iterations and
     // emits nothing. A selected empty line must still show one highlighted space
     // so the selection background is visible even with no printable content.
-    if row.content.is_empty() && editor.selection_contains_cell(line_idx, 0) {
+    if selected_empty_row {
         let style = tui::CellStyle::from_syntax(
             None,
             None,
@@ -1258,6 +1210,7 @@ fn render_cursor_transition_rows(
     previous_cursor_line: usize,
 ) {
     let screen_rows = build_screen_rows(editor, content_height, layout.content_width);
+    let diagnostics = editor.active_file_diagnostics();
     for (row_index, screen_row) in screen_rows.iter().enumerate() {
         let Some(line_idx) = screen_row.line_idx else {
             continue;
@@ -1270,7 +1223,7 @@ fn render_cursor_transition_rows(
         // new logical cursor lines are repainted in place without redrawing the
         // rest of the viewport.
         let y = CONTENT_START_ROW + row_index as u16;
-        render_screen_row(batch, editor, layout, screen_row, y);
+        render_screen_row(batch, editor, diagnostics, layout, screen_row, y);
     }
 }
 
@@ -1564,6 +1517,19 @@ pub(crate) fn render_editor(
     size: TerminalSize,
     cursor_hidden_by_overlay: &mut bool,
 ) -> io::Result<()> {
+    term.write_batch(&compose_editor_frame(
+        editor,
+        size,
+        cursor_hidden_by_overlay,
+    ))
+}
+
+/// Build the terminal output of one full frame.
+fn compose_editor_frame(
+    editor: &mut EditorState,
+    size: TerminalSize,
+    cursor_hidden_by_overlay: &mut bool,
+) -> tui::TerminalBatch {
     let mut batch = tui::TerminalBatch::new();
     batch.set_window_title(&terminal_window_title(editor));
     let cursor_shape = editor.cursor_shape();
@@ -1584,9 +1550,10 @@ pub(crate) fn render_editor(
     // Screen rows are built first so rendering can share the same wrapped-row
     // traversal for content, gutter numbering, and EOF markers.
     let screen_rows = build_screen_rows(editor, content_height, layout.content_width);
+    let diagnostics = editor.active_file_diagnostics();
     for (row, screen_row) in screen_rows.iter().enumerate() {
         let y = CONTENT_START_ROW + row as u16;
-        render_screen_row(&mut batch, editor, layout, screen_row, y);
+        render_screen_row(&mut batch, editor, diagnostics, layout, screen_row, y);
     }
 
     render_top_right_overlays(&mut batch, editor, size, layout);
@@ -1702,7 +1669,7 @@ pub(crate) fn render_editor(
         }
         batch.goto(cursor_x, cursor_y);
     }
-    term.write_batch(&batch)
+    batch
 }
 
 /// Render the bottom-right LSP progress overlay and return its covered area.
@@ -4379,12 +4346,12 @@ fn slice_display_width(input: &str, start_char: usize, max_chars: usize) -> &str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::command_completion::{CommandCompletionPopup, CommandCompletionPopupEntry};
     use crate::completion::{CompletionPopup, CompletionPopupEntry};
     use crate::dialogs::{HoverPopup, PickerPopup, PickerPreviewPopup};
-    use crate::lsp::{LspDiagnostic, LspDiagnosticSeverity, LspFileDiagnostics};
+    use crate::lsp::{LspDiagnostic, LspDiagnosticSeverity};
     use crate::mode::Mode;
     use crate::text_buffer::TextBuffer;
     use std::path::PathBuf;
@@ -4489,6 +4456,12 @@ mod tests {
                 })
                 .collect(),
         ));
+    }
+
+    /// Render the content of one row with the editor's current diagnostics.
+    fn rendered_row(editor: &EditorState, row: &ScreenRow, content_width: usize) -> String {
+        render_row_content(editor, editor.active_file_diagnostics(), row, content_width)
+            .into_owned()
     }
 
     /// Strip ANSI control sequences so assertions can inspect visible text only.
@@ -6632,7 +6605,7 @@ mod tests {
             content: "XYZ".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
         let underline_escape: &str = termion::style::Underline.as_ref();
         assert!(rendered.contains("\u{1b}["));
         assert!(rendered.contains("XY"));
@@ -6668,7 +6641,7 @@ mod tests {
             content: "XYZ".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
         let underline_escape: &str = termion::style::Underline.as_ref();
         assert!(rendered.contains("\u{1b}["));
         assert!(rendered.contains('X'));
@@ -6695,7 +6668,7 @@ mod tests {
             content: "let broken = missing_name;".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 80).into_owned();
+        let rendered = rendered_row(&editor, &row, 80);
         assert!(rendered.contains("\u{1b}[4:3m"));
     }
 
@@ -6710,7 +6683,7 @@ mod tests {
             content: "let broken = missing_name;".to_string(),
         };
 
-        let gutter = format_screen_row_gutter(&editor, &row, 2);
+        let gutter = format_screen_row_gutter(&editor, editor.active_file_diagnostics(), &row, 2);
         assert_eq!(gutter.marker, '●');
         assert_eq!(gutter.number_text, " 1 ");
     }
@@ -6730,7 +6703,7 @@ mod tests {
             row_offset: 0,
             content: "(ab)".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
         let bold_count = rendered.matches(bold_escape).count();
 
         assert!(
@@ -6770,7 +6743,7 @@ mod tests {
             row_offset: 0,
             content: "alpha beta alpha".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert_eq!(editor.search_highlight_snapshot(), vec![(0, 5), (11, 16)]);
         assert!(
@@ -6804,7 +6777,7 @@ mod tests {
             row_offset: 0,
             content: "alpha beta alpha".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert!(
             rendered.matches(&search_match_bg).count() >= 2,
@@ -6831,7 +6804,7 @@ mod tests {
             content: "fn bar() { let bar = 1; }".to_string(),
         };
         let plain = render_plain_row_content(&editor, &row.content, true).into_owned();
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert_ne!(
             rendered, plain,
@@ -6864,7 +6837,7 @@ mod tests {
             row_offset: 0,
             content: "bar bar".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert!(
             rendered.matches(&search_match_bg).count() >= 2,
@@ -6900,7 +6873,7 @@ mod tests {
             row_offset: 0,
             content: "(ab)".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 10).into_owned();
+        let rendered = rendered_row(&editor, &row, 10);
 
         assert!(
             rendered.contains(&selection_bg),
@@ -6932,7 +6905,7 @@ mod tests {
             content: "    .viewport".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
         assert!(rendered.contains("\u{1b}["));
         assert!(rendered.contains(".viewport"));
     }
@@ -6974,7 +6947,7 @@ mod tests {
             content: "beta".to_string(),
         };
 
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
         assert!(rendered.contains(&current_line_bg));
     }
 
@@ -7002,7 +6975,7 @@ mod tests {
             row_offset: 0,
             content: "abcd".to_string(),
         };
-        let rendered_limit_three = render_row_content(&editor_limit_three, &row, 20).into_owned();
+        let rendered_limit_three = rendered_row(&editor_limit_three, &row, 20);
         let limit_three_count = rendered_limit_three.matches(&overflow_bg).count();
 
         let mut editor_limit_four = EditorState::new(24);
@@ -7013,7 +6986,7 @@ mod tests {
         });
         editor_limit_four.set_color_capability(crate::themes::ColorCapability::Ansi256);
         editor_limit_four.set_cursor(crate::cursor::Cursor::new(1, 0));
-        let rendered_limit_four = render_row_content(&editor_limit_four, &row, 20).into_owned();
+        let rendered_limit_four = rendered_row(&editor_limit_four, &row, 20);
         let limit_four_count = rendered_limit_four.matches(&overflow_bg).count();
 
         assert!(
@@ -7043,7 +7016,7 @@ mod tests {
 
         let rows = build_screen_rows(&editor, 3, 4);
         let wrapped_row = rows.get(1).expect("wrapped continuation row should exist");
-        let rendered = render_row_content(&editor, wrapped_row, 4).into_owned();
+        let rendered = rendered_row(&editor, wrapped_row, 4);
         assert!(
             rendered.contains(&overflow_bg),
             "wrapped continuation rows should keep overflow highlighting"
@@ -7075,7 +7048,7 @@ mod tests {
             row_offset: 0,
             content: "a   bc".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
         assert!(
             rendered.contains(&overflow_bg),
             "overflow highlighting should account for tab-expanded display columns"
@@ -7114,7 +7087,7 @@ mod tests {
         };
         let mut batch = tui::TerminalBatch::new();
 
-        render_screen_row(&mut batch, &editor, layout, &row, CONTENT_START_ROW);
+        render_screen_row(&mut batch, &editor, None, layout, &row, CONTENT_START_ROW);
 
         let output = std::str::from_utf8(batch.as_bytes()).expect("batch output should be UTF-8");
         assert!(
@@ -7149,7 +7122,7 @@ mod tests {
             row_offset: 0,
             content: "comment body".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 76).into_owned();
+        let rendered = rendered_row(&editor, &row, 76);
 
         assert!(
             rendered.contains("\u{1b}[38;5;249m"),
@@ -7223,7 +7196,7 @@ mod tests {
             })
             .expect("one visible syntax-comment row should remain after paging");
         let plain = render_plain_row_content(&editor, &row.content, false).into_owned();
-        let rendered = render_row_content(&editor, row, layout.content_width).into_owned();
+        let rendered = rendered_row(&editor, row, layout.content_width);
 
         assert!(
             rendered != plain,
@@ -7255,7 +7228,7 @@ mod tests {
             editor.prepare_syntax_view(content_height);
         }
 
-        // Comparing every visible logical line catches stale checkpoint reuse
+        // Comparing every visible logical line catches a stale saved lexer mode
         // anywhere in the viewport instead of only on the known comment row.
         let layout = prepare_viewport_for_render(&mut editor, size);
         let screen_rows = build_screen_rows(&editor, content_height, layout.content_width);
@@ -7429,7 +7402,7 @@ mod tests {
             row_offset: 0,
             content: "missing_name foo".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         // The search match background must be present to confirm overlap.
         assert!(
@@ -7479,7 +7452,7 @@ mod tests {
             row_offset: 0,
             content: "broken_call foo".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7517,7 +7490,7 @@ mod tests {
             row_offset: 0,
             content: "some_hint_target bar".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7551,7 +7524,7 @@ mod tests {
             row_offset: 0,
             content: "info_symbol baz".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7588,7 +7561,7 @@ mod tests {
             row_offset: 0,
             content: "let broken = missing_name;".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 40).into_owned();
+        let rendered = rendered_row(&editor, &row, 40);
 
         assert!(
             rendered.contains("\u{1b}[4:3m"),
@@ -7598,6 +7571,48 @@ mod tests {
             rendered.contains(&ansi256_fg_escape(warning_fg)),
             "diagnostic foreground must be applied when no search match is active"
         );
+    }
+
+    /// Verify a plain row in the middle of a multi-line diagnostic is underlined like the first.
+    #[test]
+    fn test_multi_line_diagnostic_underlines_its_later_rows() {
+        let mut editor = EditorState::new(24);
+        *editor.buffer_mut() = TextBuffer::from_str("first\nsecond\nthird");
+        editor.set_startup_path("/tmp/multi_line_diagnostic.txt");
+        editor.apply_lsp_file_diagnostics(LspFileDiagnostics::new(
+            PathBuf::from("/tmp/multi_line_diagnostic.txt"),
+            Some(0),
+            vec![LspDiagnostic {
+                range: crate::lsp::protocol::LspRange {
+                    start: crate::lsp::protocol::LspPosition {
+                        line: 0,
+                        character: 2,
+                    },
+                    end: crate::lsp::protocol::LspPosition {
+                        line: 1,
+                        character: 3,
+                    },
+                },
+                severity: LspDiagnosticSeverity::Warning,
+                message: "too long".to_string(),
+                source: None,
+                code: None,
+            }],
+        ));
+
+        let underlined = ["first", "second", "third"]
+            .iter()
+            .enumerate()
+            .map(|(line, content)| {
+                let row = ScreenRow {
+                    line_idx: Some(line),
+                    row_offset: 0,
+                    content: content.to_string(),
+                };
+                rendered_row(&editor, &row, 40).contains("\u{1b}[4:3m")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(underlined, [true, true, false]);
     }
 
     #[test]
@@ -7628,7 +7643,7 @@ mod tests {
             row_offset: 0,
             content: "alpha beta".to_string(),
         };
-        let rendered = render_row_content(&editor, &row, 20).into_owned();
+        let rendered = rendered_row(&editor, &row, 20);
 
         assert!(
             rendered.contains(&ansi256_bg_escape(search_match_bg)),
@@ -7642,5 +7657,207 @@ mod tests {
             !rendered.contains("\u{1b}[4:3m"),
             "undercurl must not appear for a plain search match with no diagnostic"
         );
+    }
+
+    /// Count the canonical path lookups of one full frame that shows `line_count` lines.
+    fn path_lookups_per_frame(line_count: usize, prepare: fn(&mut EditorState)) -> usize {
+        let size = TerminalSize {
+            width: 100,
+            height: 40,
+        };
+        let mut editor = EditorState::new(size.content_height());
+        *editor.buffer_mut() =
+            TextBuffer::from_str(&"let value = compute(1); // note\n".repeat(line_count));
+        editor.set_startup_path("/tmp/render_path_lookups.rs");
+        prepare(&mut editor);
+        crate::editor_state::tests::take_path_lookups();
+        let _ = compose_editor_frame(&mut editor, size, &mut false);
+        crate::editor_state::tests::take_path_lookups()
+    }
+
+    /// Require that drawing more rows does not look up more paths.
+    fn assert_path_lookups_do_not_grow(prepare: fn(&mut EditorState)) {
+        let one_line = path_lookups_per_frame(1, prepare);
+        let full_screen = path_lookups_per_frame(100, prepare);
+        assert_eq!(
+            one_line, full_screen,
+            "path lookups grow with the drawn text"
+        );
+        assert!(full_screen <= 4, "{full_screen} path lookups in one frame");
+    }
+
+    /// Verify that a highlighted frame looks up paths a fixed number of times.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_highlighted_text() {
+        assert_path_lookups_do_not_grow(|_| {});
+    }
+
+    /// Verify that a Visual selection does not add path lookups per character.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_visual_selection() {
+        assert_path_lookups_do_not_grow(|editor| {
+            for character in "VG".chars() {
+                editor.handle_key(Key::Char(character));
+            }
+        });
+    }
+
+    /// Verify that visible diagnostics do not add path lookups per character.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_diagnostics() {
+        assert_path_lookups_do_not_grow(|editor| {
+            let diagnostics = (0..30)
+                .map(|line| (line, 4, 9, LspDiagnosticSeverity::Warning, "unused"))
+                .collect();
+            apply_render_test_diagnostics(editor, "/tmp/render_path_lookups.rs", diagnostics);
+        });
+    }
+
+    /// Verify that settings which style plain text do not add path lookups per character.
+    #[test]
+    fn test_frame_path_lookups_do_not_grow_with_line_settings() {
+        assert_path_lookups_do_not_grow(|editor| {
+            editor.set_startup_path("/tmp/render_path_lookups.txt");
+            editor.apply_config(&crate::config::ConfigSettings {
+                long_line_column: Some(20),
+                relative_line_numbers: Some(true),
+                ..Default::default()
+            });
+        });
+    }
+
+    /// Hand named durations over to the performance gate, or check them against `ceiling`.
+    #[cfg(all(target_os = "linux", feature = "perf-gates"))]
+    pub(crate) fn report_perf_measurements(
+        measurements: &[(&str, std::time::Duration)],
+        ceiling: std::time::Duration,
+    ) {
+        match std::env::var_os("ORDEX_PERF_OUTPUT") {
+            // CI measures twice on one machine, once per commit under comparison, so the
+            // verdict comes from the ratio and the speed of the machine cancels out.
+            Some(output_path) => {
+                let mut output = json::JsonValue::new_object();
+                for (metric, duration) in measurements {
+                    output[*metric] = (duration.as_secs_f64() * 1000.0).into();
+                }
+                std::fs::write(output_path, output.dump()).expect("write perf measurements");
+            }
+            // A standalone run has nothing to compare against.
+            None => {
+                for (metric, duration) in measurements {
+                    assert!(*duration <= ceiling, "{metric} took {duration:?}");
+                }
+            }
+        }
+    }
+
+    /// Return the median time that a key and its full frame take in a file of 20,000 lines.
+    ///
+    /// Each sample times the frame of `measured`, then types `between` and draws without timing.
+    #[cfg(all(target_os = "linux", feature = "perf-gates"))]
+    fn median_frame_time(
+        prepare: fn(&mut EditorState),
+        measured: Key,
+        between: &[Key],
+    ) -> std::time::Duration {
+        let size = TerminalSize {
+            width: 160,
+            height: 50,
+        };
+        let mut editor = EditorState::new(size.content_height());
+        *editor.buffer_mut() =
+            TextBuffer::from_str(&"let value = compute(\"text\", 1); // note\n".repeat(20_000));
+        editor.set_startup_path("/tmp/frame_perf_gate.rs");
+        editor.set_color_capability(crate::themes::ColorCapability::TrueColor);
+
+        // Start below the first screen, so that moving down scrolls on every key.
+        for character in "100Gzb".chars() {
+            editor.handle_key(Key::Char(character));
+        }
+        prepare(&mut editor);
+        let _ = compose_editor_frame(&mut editor, size, &mut false);
+        let mut durations = (0..101)
+            .map(|_| {
+                let started_at = std::time::Instant::now();
+                editor.handle_key(measured);
+                let frame = compose_editor_frame(&mut editor, size, &mut false);
+                let duration = started_at.elapsed();
+                assert!(!frame.as_bytes().is_empty());
+                for key in between {
+                    editor.handle_key(*key);
+                    let _ = compose_editor_frame(&mut editor, size, &mut false);
+                }
+                duration
+            })
+            .collect::<Vec<_>>();
+        durations.sort_unstable();
+        durations[durations.len() / 2]
+    }
+
+    /// Measure the frames that a user waits for while scrolling and typing.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "perf-gates"))]
+    fn test_frame_perf_gate() {
+        if cfg!(debug_assertions) {
+            panic!("performance gate must run in release mode");
+        }
+        let down = Key::Char('j');
+        let measurements = [
+            (
+                "frame_scroll_highlighted_ms",
+                median_frame_time(|_| {}, down, &[]),
+            ),
+            (
+                "frame_scroll_visual_selection_ms",
+                median_frame_time(
+                    |editor| {
+                        editor.handle_key(Key::Char('V'));
+                    },
+                    down,
+                    &[],
+                ),
+            ),
+            (
+                "frame_scroll_3000_diagnostics_ms",
+                median_frame_time(
+                    |editor| {
+                        let diagnostics = (0..3_000)
+                            .map(|line| (line, 4, 9, LspDiagnosticSeverity::Warning, "unused"))
+                            .collect();
+                        apply_render_test_diagnostics(
+                            editor,
+                            "/tmp/frame_perf_gate.rs",
+                            diagnostics,
+                        );
+                    },
+                    down,
+                    &[],
+                ),
+            ),
+            (
+                "frame_move_with_relative_numbers_ms",
+                median_frame_time(
+                    |editor| {
+                        editor.apply_config(&crate::config::ConfigSettings {
+                            relative_line_numbers: Some(true),
+                            ..Default::default()
+                        });
+                    },
+                    Key::Char('k'),
+                    &[down],
+                ),
+            ),
+            (
+                "frame_type_quote_ms",
+                median_frame_time(
+                    |editor| {
+                        editor.handle_key(Key::Char('O'));
+                    },
+                    Key::Char('"'),
+                    &[Key::Backspace],
+                ),
+            ),
+        ];
+        report_perf_measurements(&measurements, std::time::Duration::from_millis(50));
     }
 }

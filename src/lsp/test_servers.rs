@@ -33,7 +33,8 @@ pub(crate) enum FakeRustAnalyzerDefinitionMode {
     ///
     /// The server announces a non-quiescent workspace and answers every
     /// definition and signature-help request with `null` while loading, then
-    /// announces quiescence and starts answering both for real.
+    /// announces quiescence and starts answering both for real. A rename edits
+    /// only the requested file while loading, and `src/lib.rs` as well afterwards.
     ColdWorkspace {
         /// How long the workspace stays non-quiescent after initialize.
         loading_ms: u64,
@@ -487,6 +488,16 @@ while True:
             send({{'jsonrpc': '2.0', 'id': message['id'], 'result': {{
                 'signatures': [{{'label': 'fn helper(value: i32)'}}],
                 'activeSignature': 0}}}})
+    elif method == 'textDocument/rename':
+        log('rename')
+        loading = QUIESCENT_AT[0] is None or time.monotonic() < QUIESCENT_AT[0]
+        uri = message['params']['textDocument']['uri']
+        uris = [uri] if loading else [uri, uri.replace('main.rs', 'lib.rs')]
+        edit = {{'range': {{'start': {{'line': 0, 'character': 3}},
+                          'end': {{'line': 0, 'character': 7}}}},
+                'newText': message['params']['newName']}}
+        send({{'jsonrpc': '2.0', 'id': message['id'], 'result': {{
+            'changes': {{target: [edit] for target in uris}}}}}})
     elif method == 'textDocument/completion':
         if COMPLETION_MODE == 'empty':
             log('completion')

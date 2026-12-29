@@ -712,14 +712,6 @@ mod tests {
         );
     }
 
-    /// Record one scan measurement as JSON at `output_path`, in milliseconds.
-    #[cfg(all(target_os = "linux", feature = "perf-gates"))]
-    fn write_perf_measurement(output_path: &Path, median: std::time::Duration) {
-        let mut measurement = json::JsonValue::new_object();
-        measurement["scan_git_tracked_and_untracked_ms"] = (median.as_secs_f64() * 1000.0).into();
-        fs::write(output_path, measurement.dump()).expect("write perf measurement");
-    }
-
     #[test]
     /// Verify that Linux release builds keep Git-backed picker scans within budget.
     #[cfg(all(target_os = "linux", feature = "perf-gates"))]
@@ -771,15 +763,10 @@ mod tests {
         // cold-cache outlier while still catching sustained regressions.
         let median = durations[1];
 
-        match std::env::var_os("ORDEX_PERF_OUTPUT") {
-            // CI runs this scan twice on one machine, once per commit under
-            // comparison, so the verdict comes from the ratio of the two
-            // measurements and machine speed cancels out.
-            Some(output_path) => write_perf_measurement(Path::new(&output_path), median),
-            // A standalone run has nothing to compare against and falls back to
-            // the absolute ceiling.
-            None => assert!(median <= std::time::Duration::from_secs(1)),
-        }
+        crate::render::tests::report_perf_measurements(
+            &[("scan_git_tracked_and_untracked_ms", median)],
+            std::time::Duration::from_secs(1),
+        );
     }
 
     #[test]

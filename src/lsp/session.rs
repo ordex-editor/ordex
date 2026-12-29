@@ -885,6 +885,25 @@ enum LookupRequest {
     },
 }
 
+impl LookupRequest {
+    /// Return whether a partial answer to this request would do harm.
+    ///
+    /// Returns `true` when an answer only counts once the whole workspace is loaded, and `false`
+    /// when whatever a loading server already knows is worth using.
+    fn needs_loaded_workspace(&self) -> bool {
+        match self {
+            // Applying a partial rename leaves the other files with the old name.
+            Self::Rename { .. } => true,
+            Self::Definition(_)
+            | Self::References(_)
+            | Self::Hover(_)
+            | Self::SignatureHelp { .. }
+            | Self::Completion { .. }
+            | Self::CodeAction { .. } => false,
+        }
+    }
+}
+
 /// One lookup request together with the document snapshot it answers for.
 struct LookupCommand {
     /// Canonical path of the document the request is about.
@@ -1554,7 +1573,7 @@ impl SessionClient {
         )
     }
 
-    /// Run one lookup, asking again while answers stay empty or fail transiently.
+    /// Run one lookup, asking again while answers stay empty or partial, or fail transiently.
     ///
     /// - `document`: the editor's snapshot of the document the lookup is about.
     /// - `force_full_sync`: send that snapshot's whole text, even when the server has its version.
@@ -1576,12 +1595,16 @@ impl SessionClient {
     ) -> Result<T, SessionError> {
         let mut attempts = LookupAttempts::new(document, force_full_sync, budget);
         loop {
-            let reply = self.lookup(&mut attempts, request())?;
+            let request = request();
+            let needs_loaded_workspace = request.needs_loaded_workspace();
+            let reply = self.lookup(&mut attempts, request)?;
             match reply.response {
                 Ok(result) => {
                     let answer = parse(result, reply.applied_edit)?;
                     let synced_for_lookup = attempts.synced_for_lookup();
-                    if is_empty(&answer)
+                    let partial = needs_loaded_workspace
+                        && reply.context.readiness.workspace_loading_since.is_some();
+                    if (partial || is_empty(&answer))
                         && self.retry_empty_lookup(&mut attempts, synced_for_lookup)?
                     {
                         continue;
@@ -1881,10 +1904,10 @@ impl SessionClient {
         result
     }
 
-    /// Wait before re-asking one lookup that answered empty, when that is still worth it.
+    /// Wait before re-asking one lookup whose answer was empty or partial, when that is still worth it.
     ///
     /// Returns `true` when the caller should ask again, and `false` once the
-    /// empty answer is final. Waiting is safe because only worker threads hold a `SessionClient`.
+    /// answer is final. Waiting is safe because only worker threads hold a `SessionClient`.
     fn retry_empty_lookup(
         &self,
         attempts: &mut LookupAttempts<'_>,
@@ -4173,6 +4196,48 @@ mod tests {
             "{definition_requests} requests should stay well below the warm cadence of \
              {warm_cadence_requests}"
         );
+    }
+
+    /// Confirm a rename covers the files that a loading workspace does not know about yet.
+    #[test]
+    fn test_lookup_rename_waits_for_a_slow_workspace_to_finish_loading() {
+        let lock = lock_process_environment();
+        let tree = temp_workspace();
+        let log_path = tree.path().join("rename.log");
+        write_fake_rust_analyzer(
+            &tree,
+            &FakeRustAnalyzerConfig::cold_workspace_definition(&log_path, 1_500),
+        );
+        let _path_guard = EnvVarGuard::prepend_to_path(&lock, tree.path());
+        let main_rs = tree.path().join("src/main.rs");
+        let session = test_session(tree_workspace(&tree), &RUST_ANALYZER);
+        let request = RenameLookupRequest {
+            document: DocumentSyncRequest {
+                file_path: main_rs.clone(),
+                version: 1,
+                text: Rope::from_str("fn main() {}\n"),
+                changes: Vec::new(),
+            },
+            force_full_sync: false,
+            position: LspPosition {
+                line: 0,
+                character: 3,
+            },
+            new_name: "start".to_string(),
+        };
+
+        let edit = on_worker(&session, move |client| client.lookup_rename(&request))
+            .expect("rename lookup")
+            .expect("rename should return edits");
+
+        // Applying the early answer would rename the symbol in only one of its files.
+        let mut paths = edit
+            .document_edits
+            .into_iter()
+            .map(|document| document.path)
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, vec![tree.path().join("src/lib.rs"), main_rs]);
     }
 
     /// Confirm stale skipped syncs do not issue a second diagnostics pull.

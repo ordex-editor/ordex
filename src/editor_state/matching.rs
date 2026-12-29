@@ -14,13 +14,6 @@ pub(crate) struct MatchSpan {
     pub(crate) end: usize,
 }
 
-impl MatchSpan {
-    /// Return whether this span covers `char_idx`.
-    fn contains(self, char_idx: usize) -> bool {
-        (self.start..self.end).contains(&char_idx)
-    }
-}
-
 /// Which visible endpoint role a highlighted character belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VisibleMatchRole {
@@ -28,6 +21,15 @@ pub(crate) enum VisibleMatchRole {
     Source,
     /// The delimiter matched from the cursor-side source.
     Target,
+}
+
+/// Columns of one line that belong to one endpoint of the visible passive match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MatchColumns {
+    /// Highlighted columns of the line.
+    pub(crate) columns: Range<usize>,
+    /// Endpoint that the columns belong to.
+    pub(crate) role: VisibleMatchRole,
 }
 
 /// Visible-only passive match pair used by rendering.
@@ -141,30 +143,29 @@ impl MatchingState {
         self.match_cache.insert(target.start, source);
     }
 
-    /// Return the visible match role covering `char_idx`, if any.
-    pub(crate) fn visible_match_role(&self, char_idx: usize) -> Option<VisibleMatchRole> {
-        let visible = self.visible_match?;
-        if visible.source.contains(char_idx) {
-            Some(VisibleMatchRole::Source)
-        } else if visible.target.contains(char_idx) {
-            Some(VisibleMatchRole::Target)
-        } else {
-            None
-        }
-    }
-
-    /// Return whether one visible passive match endpoint intersects `line_idx`.
-    pub(crate) fn line_has_visible_match(&self, buffer: &TextBuffer, line_idx: usize) -> bool {
-        let Some(visible) = self.visible_match else {
-            return false;
-        };
-        let line_start = buffer.line_to_char(line_idx);
-        let line_end = line_start + buffer.line_len(line_idx);
-
-        // Endpoint spans are exclusive, so any overlap means the rendered line
-        // needs styled output even if syntax and selection are otherwise empty.
-        visible.source.start < line_end && line_start < visible.source.end
-            || visible.target.start < line_end && line_start < visible.target.end
+    /// Return the parts of the visible passive match on `line_idx`, the cursor side first.
+    pub(crate) fn visible_match_on_line(
+        &self,
+        buffer: &TextBuffer,
+        line_idx: usize,
+    ) -> Vec<MatchColumns> {
+        self.visible_match.map_or_else(Vec::new, |visible| {
+            let line_start = buffer.line_to_char(line_idx);
+            let line_end = line_start + buffer.line_len(line_idx);
+            // Spans are exclusive character ranges, so a non-empty overlap is on this line.
+            [
+                (visible.source, VisibleMatchRole::Source),
+                (visible.target, VisibleMatchRole::Target),
+            ]
+            .into_iter()
+            .filter(|(span, _)| span.start < line_end && line_start < span.end)
+            .map(|(span, role)| MatchColumns {
+                columns: span.start.max(line_start) - line_start
+                    ..span.end.min(line_end) - line_start,
+                role,
+            })
+            .collect()
+        })
     }
 
     /// Return a stable snapshot of the current visible passive match spans.

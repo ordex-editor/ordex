@@ -141,15 +141,6 @@ impl SearchHighlightState {
         self.visible_matches = visible_matches;
     }
 
-    /// Return whether one cached visible search highlight intersects `line_idx`.
-    ///
-    /// Returns `true` when one cached visible search-result span overlaps the
-    /// logical line, and `false` when the line has no cached visible result.
-    pub(crate) fn line_has_visible_match(&self, line_idx: usize) -> bool {
-        self.line_spans(line_idx)
-            .is_some_and(|spans| !spans.is_empty())
-    }
-
     /// Return the visible search-result spans for `line_idx`, if any.
     pub(crate) fn line_spans(&self, line_idx: usize) -> Option<&[SearchHighlightSpan]> {
         let line_idx = self

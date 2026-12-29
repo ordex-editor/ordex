@@ -342,31 +342,14 @@ impl EditorState {
         self.matching.reset(self.syntax.generation());
     }
 
-    /// Return the visible match role covering `char_idx`, if any.
-    pub(crate) fn visible_match_role(&self, char_idx: usize) -> Option<VisibleMatchRole> {
-        self.matching.visible_match_role(char_idx)
-    }
-
-    /// Return whether one visible passive match endpoint intersects `line_idx`.
-    ///
-    /// Returns `true` when the current visible `%`-match highlight touches that
-    /// line, and `false` when the line has no visible passive match endpoint.
-    pub(crate) fn line_has_visible_match(&self, line_idx: usize) -> bool {
-        self.matching.line_has_visible_match(&self.buffer, line_idx)
+    /// Return the parts of the visible passive match on `line_idx`, the cursor side first.
+    pub(crate) fn visible_match_on_line(&self, line_idx: usize) -> Vec<MatchColumns> {
+        self.matching.visible_match_on_line(&self.buffer, line_idx)
     }
 
     /// Return a stable snapshot of the current visible passive match spans.
     pub(crate) fn visible_match_snapshot(&self) -> Option<(usize, usize, usize, usize)> {
         self.matching.visible_match_snapshot()
-    }
-
-    /// Return whether one visible search-result highlight intersects `line_idx`.
-    ///
-    /// Returns `true` when one cached visible search-result span overlaps that
-    /// logical line, and `false` when the line has no cached visible result.
-    pub(crate) fn line_has_visible_search_match(&self, line_idx: usize) -> bool {
-        self.search_highlighting.line_has_visible_match(line_idx)
-            || !self.substitute_preview_line_spans(line_idx).is_empty()
     }
 
     /// Return the visible search-result spans for `line_idx`.
@@ -395,14 +378,6 @@ impl EditorState {
     /// Return the redraw token for transient substitute preview content.
     pub(crate) fn substitute_preview_revision(&self) -> u64 {
         self.substitute_preview_revision
-    }
-
-    /// Return whether `line_idx` has one temporary substitute-preview highlight.
-    ///
-    /// Returns `true` when either the typed pattern or the previewed replacement
-    /// currently highlights visible cells on `line_idx`, and `false` otherwise.
-    pub(crate) fn line_has_visible_substitute_preview_match(&self, line_idx: usize) -> bool {
-        !self.substitute_preview_line_spans(line_idx).is_empty()
     }
 
     /// Return the visible substitute-preview highlight spans for `line_idx`.
@@ -441,7 +416,7 @@ impl EditorState {
             )
     }
 
-    /// Compute exact syntax spans for one logical line from the nearest checkpoint.
+    /// Compute exact syntax spans for one logical line from the nearest saved lexer mode.
     #[cfg(test)]
     pub(crate) fn compute_syntax_spans_for_line(&self, line_index: usize) -> Vec<HighlightSpan> {
         self.syntax.compute_spans_for_line(&self.buffer, line_index)

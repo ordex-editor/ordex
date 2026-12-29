@@ -60,6 +60,7 @@ use crate::visible_whitespace::VisibleWhitespace;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use termion::event::Key;
@@ -103,10 +104,11 @@ use lookup::{
     ActiveSignatureHelpLookup, LookupTokenSource,
 };
 use macros::{MacroState, PendingMacro};
-pub(crate) use matching::VisibleMatchRole;
+pub(crate) use matching::{MatchColumns, VisibleMatchRole};
 use operator::{ExecutedOperatorCommand, OperatorKind, PendingOperator, TextObjectPrefix};
 use prompt_history::{PromptHistory, PromptHistoryKind, PromptHistoryScope};
 use registers::PendingRegister;
+pub(crate) use search_highlighting::SearchHighlightSpan;
 
 const DEFAULT_INDENT_WIDTH: usize = 4;
 const DEFAULT_TAB_WIDTH: usize = 8;
@@ -515,15 +517,13 @@ impl BlockSelection {
         self.end_line.saturating_sub(self.start_line) + 1
     }
 
-    /// Return whether this block highlights `column` on `line_idx`.
+    /// Return the real characters of `line_idx` inside this block, or `None` for lines outside it.
     ///
-    /// Returns `true` when the logical cell falls inside the block and maps to a
-    /// real buffer character on that line, and `false` for lines or columns
-    /// outside the block bounds or beyond the line end.
-    fn contains_cell(self, buffer: &TextBuffer, line_idx: usize, column: usize) -> bool {
-        (self.start_line..=self.end_line).contains(&line_idx)
-            && (self.left_column..=self.right_column).contains(&column)
-            && column < buffer.line_len(line_idx)
+    /// The columns are empty when the line ends before the block starts.
+    fn columns_on_line(self, buffer: &TextBuffer, line_idx: usize) -> Option<Range<usize>> {
+        (self.start_line..=self.end_line)
+            .contains(&line_idx)
+            .then(|| self.left_column..(self.right_column + 1).min(buffer.line_len(line_idx)))
     }
 
     /// Return the concrete character ranges selected on each touched line.
@@ -589,18 +589,23 @@ enum VisualSelection {
 }
 
 impl VisualSelection {
-    /// Return whether this selection highlights `column` on `line_idx`.
-    ///
-    /// Returns `true` when the given logical cell belongs to this selection and
-    /// `false` when it falls outside the selected region.
-    fn contains_cell(self, buffer: &TextBuffer, line_idx: usize, column: usize) -> bool {
-        match self {
+    /// Return the columns of `line_idx` that this selection highlights, if any.
+    fn columns_on_line(self, buffer: &TextBuffer, line_idx: usize) -> Option<Range<usize>> {
+        let columns = match self {
             Self::Character(selection) | Self::Line(selection) => {
-                let char_idx = buffer.line_to_char(line_idx) + column;
-                (selection.start..selection.end).contains(&char_idx)
+                let line_start = buffer.line_to_char(line_idx);
+                let line_end = if line_idx + 1 < buffer.lines_count() {
+                    buffer.line_to_char(line_idx + 1)
+                } else {
+                    buffer.chars_count()
+                };
+                // Limit the selection to this line, then count from the start of the line.
+                selection.start.max(line_start) - line_start
+                    ..selection.end.clamp(line_start, line_end) - line_start
             }
-            Self::Block(selection) => selection.contains_cell(buffer, line_idx, column),
-        }
+            Self::Block(selection) => selection.columns_on_line(buffer, line_idx)?,
+        };
+        (!columns.is_empty()).then_some(columns)
     }
 }
 
@@ -2971,7 +2976,9 @@ impl EditorState {
     }
 
     /// Return the current diagnostics snapshot for the active buffer, if any.
-    fn active_file_diagnostics(&self) -> Option<&LspFileDiagnostics> {
+    ///
+    /// Each call resolves the file's path on disk, so look the snapshot up once and pass it on.
+    pub(crate) fn active_file_diagnostics(&self) -> Option<&LspFileDiagnostics> {
         let file_path = normalize_lookup_path(&self.file_path)?;
         let diagnostics = self.lsp_diagnostics.get(&file_path)?;
         match diagnostics.version {
@@ -2983,21 +2990,6 @@ impl EditorState {
             }
             _ => None,
         }
-    }
-
-    /// Return the strongest diagnostic starting on `line`, if any.
-    pub(crate) fn line_diagnostic_severity(&self, line: usize) -> Option<LspDiagnosticSeverity> {
-        self.active_file_diagnostics()?.line_severity(line)
-    }
-
-    /// Return the strongest diagnostic covering `line` and `character`, if any.
-    pub(crate) fn diagnostic_severity_at_position(
-        &self,
-        line: usize,
-        character: usize,
-    ) -> Option<LspDiagnosticSeverity> {
-        self.active_file_diagnostics()?
-            .severity_at_position(line, character)
     }
 
     /// Return the strongest active-buffer diagnostic covering the cursor, if any.
@@ -3165,7 +3157,22 @@ impl EditorState {
             || self.pending_swap_refresh_at.is_some()
             || self.pending_lsp_sync_at.is_some()
             || self.has_named_file_paths()
+            || self.has_idle_syntax_work()
             || self.search_count.should_background_poll()
+    }
+
+    /// Return whether idle time should go to lines whose syntax an edit left unverified.
+    ///
+    /// Returns `true` while such lines remain. Returns `false` once there are none, and always in
+    /// Insert mode, where closing the string being typed soon proves the saved modes right.
+    pub(crate) fn has_idle_syntax_work(&self) -> bool {
+        !self.mode.is_insert() && self.syntax.has_unverified_lines()
+    }
+
+    /// Verify the syntax of a few of the lines that an edit left unverified.
+    pub(crate) fn verify_syntax_slice(&self) {
+        // Lexing this many lines takes a few milliseconds, which a key can wait for.
+        self.syntax.verify_slice(&self.buffer, 256);
     }
 
     /// Return whether file-picker scan or deferred filter work is currently active.
@@ -6288,15 +6295,31 @@ impl EditorState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app;
     use crate::lsp::protocol::{LspSignatureHelp, LspSignatureInformation};
+    use std::cell::Cell;
     use std::fs;
     use std::thread;
     use test_utils::{
         CurrentDirectoryGuard, EnvVarGuard, TempFile, TempTree, lock_process_environment,
     };
+
+    thread_local! {
+        /// Canonical path lookups made by the current test.
+        static PATH_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Record one canonical path lookup, which costs a system call per directory.
+    pub(crate) fn count_path_lookup() {
+        PATH_LOOKUPS.set(PATH_LOOKUPS.get() + 1);
+    }
+
+    /// Return how many canonical path lookups happened since the last call.
+    pub(crate) fn take_path_lookups() -> usize {
+        PATH_LOOKUPS.replace(0)
+    }
 
     fn create_editor_with_content(content: &str) -> EditorState {
         let mut editor = EditorState::new(24);
@@ -6436,6 +6459,11 @@ mod tests {
             // avoid starving producers before the next drain iteration.
             thread::yield_now();
         }
+    }
+
+    /// Return the strongest severity of the active diagnostics that start on `line`.
+    fn line_severity(editor: &EditorState, line: usize) -> Option<LspDiagnosticSeverity> {
+        editor.active_file_diagnostics()?.line_severity(line)
     }
 
     /// Apply ordered diagnostics to the active test buffer at `path`.
@@ -9452,8 +9480,8 @@ mod tests {
     /// Verify a CRLF insert keeps later lines highlighted against a full relex.
     ///
     /// Miscounting the inserted line breaks shifts every line-indexed syntax
-    /// checkpoint past the edit, so a later window resumes from a checkpoint
-    /// describing the wrong line and renders comment text as code.
+    /// mode saved past the edit, so a later window resumes from a mode that
+    /// belongs to another line and renders comment text as code.
     #[test]
     fn test_crlf_insert_keeps_scrolled_syntax_spans_exact() {
         let mut source = String::new();
@@ -9475,8 +9503,8 @@ mod tests {
         let insert_at = editor.buffer.line_to_char(2);
         editor.insert_buffer_text(insert_at, "let a = 1;\r\n");
 
-        // Reaching the end of the file clears the dirty frontier, so later
-        // windows resume from the spliced checkpoints instead of replaying.
+        // Reaching the end of the file verifies every saved mode, so the windows
+        // below resume from the moved modes instead of lexing from the edit.
         let line_count = editor.buffer.lines_count();
         editor
             .viewport
@@ -9513,7 +9541,7 @@ mod tests {
         editor.prepare_syntax_view(1);
 
         assert_eq!(editor.buffer.lines_count(), 1);
-        assert!(editor.syntax.document_state().checkpoint_count() >= 1);
+        assert!(!editor.syntax.has_unverified_lines());
         assert_eq!(editor.syntax.document_state().span_window_line_count(), 1);
         assert!(
             editor.syntax_spans_for_line(0).iter().any(|span| {
@@ -14779,11 +14807,58 @@ fn nested() {
 
         assert_eq!(editor.mode, Mode::Visual(VisualKind::Block));
         assert_eq!(editor.selection_range(), None);
-        assert!(editor.selection_contains_cell(0, 1));
-        assert!(editor.selection_contains_cell(0, 2));
-        assert!(!editor.selection_contains_cell(1, 1));
-        assert!(editor.selection_contains_cell(2, 1));
-        assert!(editor.selection_contains_cell(2, 2));
+        assert_eq!(editor.selection_columns_on_line(0), Some(1..3));
+        assert_eq!(editor.selection_columns_on_line(1), None);
+        assert_eq!(editor.selection_columns_on_line(2), Some(1..3));
+    }
+
+    /// Verify the selected columns of every line agree with the selection as a whole.
+    #[test]
+    fn test_selection_columns_match_the_selected_characters() {
+        let content = "abcd\n\na\nabcdef\n\nxyz";
+        for start_line in 0..6 {
+            for keys in ["v", "vj", "vjl", "vjjl", "vk", "vkkl", "V", "Vj", "Vkk"] {
+                let mut editor = create_editor_with_content(content);
+                let start_column = 1.min(editor.buffer.line_len(start_line).saturating_sub(1));
+                editor.cursor = Cursor::new(start_line, start_column);
+                for character in keys.chars() {
+                    editor.handle_key(Key::Char(character));
+                }
+                let (start, end) = editor.selection_range().expect("active selection");
+
+                // Rebuild the selection from its lines, line breaks included.
+                let selected = (0..editor.buffer.lines_count())
+                    .filter_map(|line| {
+                        let line_start = editor.buffer.line_to_char(line);
+                        let columns = editor.selection_columns_on_line(line)?;
+                        assert!(!columns.is_empty(), "{keys} from line {start_line}");
+                        Some(columns.map(move |column| line_start + column))
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    selected,
+                    (start..end).collect::<Vec<_>>(),
+                    "{keys} from line {start_line}"
+                );
+            }
+        }
+    }
+
+    /// Verify a block selection takes only real characters, and skips lines that are too short.
+    #[test]
+    fn test_selection_columns_of_a_block_stop_at_each_line_end() {
+        let mut editor = create_editor_with_content("abcd\n\na\nabcdef\nxyz");
+        editor.cursor = Cursor::new(0, 1);
+        editor.handle_key(Key::Ctrl('v'));
+        for character in "jjjll".chars() {
+            editor.handle_key(Key::Char(character));
+        }
+
+        let columns = (0..5)
+            .map(|line| editor.selection_columns_on_line(line))
+            .collect::<Vec<_>>();
+        assert_eq!(columns, [Some(1..4), None, None, Some(1..4), None]);
     }
 
     #[test]
@@ -15008,10 +15083,9 @@ fn nested() {
         editor.handle_key(Key::Char('v'));
 
         assert_eq!(editor.mode, Mode::Visual(VisualKind::Block));
-        assert!(editor.selection_contains_cell(0, 1));
-        assert!(editor.selection_contains_cell(0, 2));
-        assert!(!editor.selection_contains_cell(1, 1));
-        assert!(editor.selection_contains_cell(2, 1));
+        assert_eq!(editor.selection_columns_on_line(0), Some(1..3));
+        assert_eq!(editor.selection_columns_on_line(1), None);
+        assert_eq!(editor.selection_columns_on_line(2), Some(1..3));
     }
 
     #[test]
@@ -15585,13 +15659,13 @@ fn nested() {
         );
 
         assert_eq!(
-            editor.line_diagnostic_severity(0),
+            line_severity(&editor, 0),
             Some(LspDiagnosticSeverity::Error)
         );
 
         editor.insert_buffer_text(5, "!");
 
-        assert_eq!(editor.line_diagnostic_severity(0), None);
+        assert_eq!(line_severity(&editor, 0), None);
         assert_eq!(editor.cursor_diagnostic(), None);
     }
 
@@ -15622,7 +15696,7 @@ fn nested() {
         ));
         editor.insert_buffer_text(5, "!");
 
-        assert_eq!(editor.line_diagnostic_severity(0), None);
+        assert_eq!(line_severity(&editor, 0), None);
         assert!(
             editor.apply_document_sync_outcome(DocumentSyncOutcome::Synced {
                 buffer_id: editor.active_buffer_id,
@@ -15630,7 +15704,7 @@ fn nested() {
             })
         );
         assert_eq!(
-            editor.line_diagnostic_severity(0),
+            line_severity(&editor, 0),
             Some(LspDiagnosticSeverity::Error)
         );
     }

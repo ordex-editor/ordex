@@ -43,7 +43,9 @@ is an alias for `:edit!`. `:A` is an alias for `:alternate`.
 
 LSP rename applies the returned workspace edit directly in Ordex. Open buffers are
 updated in memory, and unopened files touched by the rename are opened as buffers
-and edited there instead of being written on disk immediately.
+and edited there instead of being written on disk immediately. While the language
+server reports that it is still loading the project, the rename waits for it, so that
+no file is missed.
 
 `<Space>a` opens an LSP code-action picker for the current cursor context. Ordex
 applies supported edit-bearing actions through the same workspace-edit path as

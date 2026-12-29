@@ -266,8 +266,6 @@ fn run_event_loop(
     context: &mut EventLoopContext<'_>,
     mut terminal_size: TerminalSize,
 ) -> io::Result<EventLoopOutcome> {
-    const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(50);
-    const FILE_PICKER_BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(10);
     // Longest a queued full redraw may stay unpainted while input keeps arriving.
     const RENDER_COALESCE_WINDOW: Duration = Duration::from_millis(100);
     let mut needs_render = false;
@@ -275,6 +273,8 @@ fn run_event_loop(
     let mut needs_cursor_render = false;
     let mut needs_vertical_cursor_render = None;
     let mut shutdown_warning = None;
+    // Whether a wait for input timed out since the last key.
+    let mut input_paused = false;
     // The discovery popup can temporarily hide the terminal cursor when it lands
     // on top of the logical cursor cell. Track that across redraws so we only
     // emit `Show`/`Hide` when the visibility state actually changes.
@@ -350,28 +350,23 @@ fn run_event_loop(
 
         // Poll while asynchronous picker work or a live language-server session
         // may still update visible UI state without user input.
-        let next_input =
-            if editor.needs_background_poll() || context.lsp_manager.should_background_poll() {
-                // Active picker scans stream batches frequently, so the shorter
-                // timeout reduces latency between background discoveries and UI updates.
-                let background_poll_interval = if editor.file_picker_background_active() {
-                    FILE_PICKER_BACKGROUND_POLL_INTERVAL
-                } else {
-                    BACKGROUND_POLL_INTERVAL
-                };
-                tui::Terminal::read_input_event_timeout(background_poll_interval)
-            } else {
-                // Nothing is queued to draw and no background work can change the
-                // screen, so idling here until a key arrives is the whole point.
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "the editor thread waits here for the next key, and only while it has \
+        let next_input = if editor.needs_background_poll()
+            || context.lsp_manager.should_background_poll()
+        {
+            tui::Terminal::read_input_event_timeout(background_poll_interval(editor, input_paused))
+        } else {
+            // Nothing is queued to draw and no background work can change the
+            // screen, so idling here until a key arrives is the whole point.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the editor thread waits here for the next key, and only while it has \
                               no frame to paint and no background work to poll"
-                )]
-                tui::Terminal::read_input_event().map(Some)
-            };
+            )]
+            tui::Terminal::read_input_event().map(Some)
+        };
         match next_input {
             Ok(Some(input)) => {
+                input_paused = false;
                 let mode_before = editor.mode_name();
                 // Compare visible state before and after the key to pick the smallest redraw.
                 let before = RenderSnapshot::capture(editor);
@@ -415,6 +410,11 @@ fn run_event_loop(
                 );
             }
             Ok(None) => {
+                input_paused = true;
+                // One slice per turn lets the loop look for input and signals in between.
+                if editor.has_idle_syntax_work() {
+                    editor.verify_syntax_slice();
+                }
                 let before = RenderSnapshot::capture(editor);
                 handle_editor_request(
                     editor,
@@ -467,6 +467,21 @@ fn run_event_loop(
         exit_code: editor.quit_exit_code(),
         shutdown_warning,
     })
+}
+
+/// Return how long the event loop waits for input before it looks at background work.
+///
+/// `input_paused` tells whether a wait already timed out since the last key.
+fn background_poll_interval(editor: &EditorState, input_paused: bool) -> Duration {
+    if input_paused && editor.has_idle_syntax_work() {
+        Duration::ZERO
+    } else if editor.file_picker_background_active() {
+        // Active picker scans stream batches frequently, so a shorter timeout
+        // reduces latency between background discoveries and UI updates.
+        Duration::from_millis(10)
+    } else {
+        Duration::from_millis(50)
+    }
 }
 
 /// Apply one render decision to the queued redraw flags for the next loop turn.
@@ -1242,6 +1257,39 @@ mod tests {
     use crate::session;
     use std::fs;
     use std::path::PathBuf;
+
+    /// Verify that idle turns finish the syntax of a long file, and that a key delays them.
+    #[test]
+    fn idle_turns_verify_the_syntax_that_an_edit_left() {
+        let waiting = Duration::from_millis(50);
+        let mut editor = EditorState::new(24);
+        *editor.buffer_mut() =
+            crate::text_buffer::TextBuffer::from_str(&"let value = 1;\n".repeat(5_000));
+        editor.set_startup_path("idle_syntax.rs");
+        assert_eq!(background_poll_interval(&editor, true), waiting);
+
+        // The string that opens here changes every line below.
+        for key in [Key::Char('i'), Key::Char('"')] {
+            editor.handle_key(key);
+        }
+        assert_eq!(background_poll_interval(&editor, true), waiting);
+        editor.handle_key(Key::Esc);
+        assert!(editor.needs_background_poll());
+        assert_eq!(background_poll_interval(&editor, false), waiting);
+
+        // The loop asks for the interval again before every slice.
+        let mut slices = 0;
+        while background_poll_interval(&editor, true) == Duration::ZERO {
+            editor.verify_syntax_slice();
+            slices += 1;
+            assert!(slices <= 20, "the idle work does not end");
+        }
+        assert!(
+            slices > 10,
+            "{slices} slices are too long to keep up with keys"
+        );
+        assert_eq!(background_poll_interval(&editor, true), waiting);
+    }
 
     /// Autosave should rewrite the loaded session name back to disk during quit.
     #[test]

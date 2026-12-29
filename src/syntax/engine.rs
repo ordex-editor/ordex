@@ -3,13 +3,13 @@
 //! The engine keeps editor-owned derived state for the current document and
 //! lexes lines with shared helpers driven by profile data.
 //!
-//! The cache design is inspired by Xi's syntax-highlighting write-ups: the
-//! document keeps sparse restart checkpoints plus frontier markers, while the
-//! renderer materializes only one bounded flat span window for the visible
-//! region. Checkpoints remember resumable lexer state, frontiers mark where
-//! downstream syntax may still be stale, and the span window holds the exact
-//! spans that the TUI needs right now.
+//! The document saves the lexer mode in which some of its lines start, so that a
+//! lookup lexes only a few lines above the one that it needs. An edit leaves the
+//! modes below it in place but unverified, and lexing stops as soon as it arrives
+//! at one of them in the same mode. VS Code and Vim work the same way. The span
+//! window holds the exact spans that the TUI needs right now.
 
+use crate::syntax::entry_states::{EntryStates, LineEntry};
 use crate::syntax::helpers::{
     LineCursor, consume_identifier, consume_number, identifier_can_start, number_can_start,
 };
@@ -17,7 +17,7 @@ use crate::syntax::markup::lex_markup_line;
 use crate::syntax::profile::*;
 use crate::syntax::profiles::detect_language_details;
 use crate::text_buffer::{TextBuffer, TextSlice};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
 
@@ -62,9 +62,8 @@ pub(crate) struct BufferEdit {
     pub(crate) new_end_line: usize,
     /// Whether the edit changes the inherited lexer state for later lines.
     ///
-    /// `true` means later sparse checkpoints and frontiers must be rebuilt from
-    /// replay. `false` means the untouched suffix still inherits the same entry
-    /// state, so its sparse metadata can be shifted and reused.
+    /// `true` means that the modes saved below the edit are unverified until lexing
+    /// confirms them. `false` means that the text below starts in the same mode.
     pub(crate) may_change_later_line_state: bool,
 }
 
@@ -153,33 +152,9 @@ pub(crate) struct LineParseResult {
     pub(crate) exit_mode: LineLexMode,
 }
 
-/// Cached state for one logical line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LineLexState {
-    /// Entry mode inherited from the previous line.
-    pub(crate) entry_mode: LineLexMode,
-    /// Exit mode produced after lexing this line.
-    pub(crate) exit_mode: LineLexMode,
-    /// Syntax-generation number that produced this cached line state.
-    ///
-    /// The engine increments the document generation each time it opens a new
-    /// document or applies an edit. Revisions on line states let tests and
-    /// incremental relex logic distinguish cache entries produced before the
-    /// current edit from ones refreshed during the current generation.
-    pub(crate) revision: u64,
-    /// Whether this line is stable for its current inherited entry mode.
-    ///
-    /// A stable line is one whose cached spans and exit mode already match what
-    /// the lexer would produce if re-run with the same `entry_mode`. Once an
-    /// incremental relex reaches a stable line after the edited region, later
-    /// lines can keep their cached results because the carried multiline state
-    /// will no longer change downstream.
-    pub(crate) stable: bool,
-}
-
 /// Exact replay result for one logical line.
 ///
-/// A replayed line is produced by restarting from the nearest syntax checkpoint
+/// A replayed line is produced by restarting from the nearest saved lexer mode
 /// and re-running the lexer until this logical line is reached. Callers use it
 /// when they need exact off-screen syntax state without mutating the prepared
 /// visible span window.
@@ -198,29 +173,6 @@ pub(crate) struct ReplayedLine<'a> {
     pub(crate) exit_mode: LineLexMode,
     /// Exact highlight spans produced for the replayed text.
     pub(crate) spans: Vec<HighlightSpan>,
-}
-
-impl Default for LineLexState {
-    /// Build a plain, stable line state with no inherited multiline context.
-    fn default() -> Self {
-        Self {
-            entry_mode: LineLexMode::Plain,
-            exit_mode: LineLexMode::Plain,
-            revision: 0,
-            stable: true,
-        }
-    }
-}
-
-/// Sparse checkpoint used to restart incremental lexing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Checkpoint {
-    /// Cached lex state for the checkpoint line.
-    ///
-    /// Checkpoints are the sparse restart points in the Xi-inspired design:
-    /// replay can resume from one of these lines instead of re-lexing from the
-    /// top of the document every time the visible window moves.
-    pub(crate) state: LineLexState,
 }
 
 /// Flat span cache for one bounded contiguous line window.
@@ -277,33 +229,17 @@ pub(crate) struct DocumentHighlightState {
     pub(crate) active_profile: Option<LanguageId>,
     /// Source of the active detection result.
     pub(crate) detection_source: DetectionSource,
-    /// Sparse restart points used to resume incremental lexing.
-    pub(crate) checkpoints: BTreeMap<usize, Checkpoint>,
-    /// Dirty lines whose downstream syntax may still need revalidation.
-    ///
-    /// Frontiers are the sparse "work remains from here" markers from the
-    /// Xi-style model. The earliest frontier at or before a requested window
-    /// tells the engine where carried multiline state might still diverge.
-    pub(crate) frontier: BTreeSet<usize>,
-    /// Flat spans for the currently prepared viewport window.
-    ///
-    /// This is the exact render cache: only visible/recent lines are
-    /// materialized densely, while checkpoints/frontiers remain sparse.
+    /// Lexer modes saved for some lines. Lookups that only borrow the engine save what
+    /// they learn, hence the cell.
+    entry_states: RefCell<EntryStates>,
+    /// Exact spans of the lines in the currently prepared viewport window.
     pub(crate) span_window: SpanWindowCache,
-    /// Monotonic syntax-generation counter for the current document cache.
-    ///
-    /// Each document open or text edit advances this number. Cached line states
-    /// record the generation that produced them so incremental tests can verify
-    /// how far relexing propagated and the engine can reason about cache freshness.
+    /// Number that differs after each document open or text edit, so that other caches
+    /// can tell whether they describe the current text.
     pub(crate) generation: u64,
-    /// Whether the document has reached full lex correctness.
-    pub(crate) fully_lexed: bool,
-    /// Running total of lines processed inside `rebuild_window` loops.
-    ///
-    /// Counting loop iterations lets tests verify that non-stateful edits skip
-    /// work via the early-exit path without depending on wall-clock timing.
+    /// Lines lexed since a test last asked, which measures work without a clock.
     #[cfg(test)]
-    pub(crate) lines_replayed: usize,
+    lines_lexed: std::cell::Cell<usize>,
 }
 
 impl Default for DocumentHighlightState {
@@ -312,18 +248,11 @@ impl Default for DocumentHighlightState {
         Self {
             active_profile: None,
             detection_source: DetectionSource::PlainFallback,
-            checkpoints: BTreeMap::from([(
-                0,
-                Checkpoint {
-                    state: LineLexState::default(),
-                },
-            )]),
-            frontier: BTreeSet::new(),
+            entry_states: RefCell::default(),
             span_window: SpanWindowCache::default(),
             generation: 0,
-            fully_lexed: true,
             #[cfg(test)]
-            lines_replayed: 0,
+            lines_lexed: std::cell::Cell::default(),
         }
     }
 }
@@ -334,98 +263,18 @@ impl DocumentHighlightState {
         self.span_window.spans_for_line(line_index)
     }
 
-    /// Replace the sparse state with one plain-text baseline at line 0.
+    /// Forget the lexed text and treat every line as plain.
     fn reset_plain(&mut self) {
-        self.checkpoints.clear();
-        self.checkpoints.insert(
-            0,
-            Checkpoint {
-                state: LineLexState::default(),
-            },
-        );
-        self.frontier.clear();
+        self.entry_states = RefCell::default();
         self.span_window.clear();
-        self.fully_lexed = true;
-    }
-
-    /// Shift sparse line-indexed caches after one line-count delta.
-    ///
-    /// Stateful edits can change the carried lexer mode for every later line, so
-    /// only strictly earlier sparse metadata stays safe in that case. Plain edits
-    /// keep the old suffix valid after a line-number shift.
-    fn shift_after_edit(&mut self, edit: BufferEdit) {
-        if !edit.may_change_later_line_state {
-            let old_count = edit
-                .old_end_line
-                .saturating_sub(edit.start_line)
-                .saturating_add(1);
-            let new_count = edit
-                .new_end_line
-                .saturating_sub(edit.start_line)
-                .saturating_add(1);
-            let delta = new_count as isize - old_count as isize;
-            let shift_from = edit.old_end_line.saturating_add(1);
-
-            // Plain edits keep the same carried entry mode for the untouched
-            // suffix, so later checkpoints/frontiers can follow the line splice.
-            shift_sparse_keys(&mut self.checkpoints, edit.start_line, shift_from, delta);
-            shift_sparse_keys_set(&mut self.frontier, edit.start_line, shift_from, delta);
-            self.checkpoints.entry(0).or_insert_with(|| Checkpoint {
-                state: LineLexState::default(),
-            });
-            self.span_window.clear();
-            return;
-        }
-
-        // Prefix checkpoints and dirty markers remain valid because the edit
-        // cannot change their carried state. Later sparse entries must be
-        // rebuilt from replay because even unchanged text can inherit a new
-        // multiline state after the edit.
-        self.checkpoints
-            .retain(|line_index, _| *line_index < edit.start_line);
-        self.frontier
-            .retain(|line_index| *line_index < edit.start_line);
-        self.checkpoints.entry(0).or_insert_with(|| Checkpoint {
-            state: LineLexState::default(),
-        });
-
-        // Any overlapping prepared spans may now point at the wrong logical
-        // lines, so drop the window and rebuild it lazily when rendering asks.
-        self.span_window.clear();
-    }
-
-    /// Return the latest checkpoint at or before `line_index`.
-    fn checkpoint_before_or_at(&self, line_index: usize) -> (usize, &Checkpoint) {
-        self.checkpoints
-            .range(..=line_index)
-            .next_back()
-            .or_else(|| self.checkpoints.first_key_value())
-            .map(|(line, checkpoint)| (*line, checkpoint))
-            .expect("line zero checkpoint should always exist")
-    }
-
-    /// Return the earliest dirty frontier line that can affect `end_line`.
-    fn frontier_before_or_at(&self, end_line: usize) -> Option<usize> {
-        self.frontier.range(..=end_line).next().copied()
     }
 
     /// Return whether the prepared window fully covers the requested line span.
+    ///
+    /// Returns `true` when the window holds the spans of every requested line, and
+    /// `false` when it has to be rebuilt first.
     fn window_covers(&self, start_line: usize, end_line: usize) -> bool {
         self.span_window.contains_line(start_line) && self.span_window.contains_line(end_line)
-    }
-
-    /// Return the number of sparse checkpoints currently tracked.
-    #[cfg(test)]
-    pub(crate) fn checkpoint_count(&self) -> usize {
-        self.checkpoints.len()
-    }
-
-    /// Return the cached state for one checkpoint line, if present.
-    #[cfg(test)]
-    pub(crate) fn checkpoint_state(&self, line_index: usize) -> Option<&LineLexState> {
-        self.checkpoints
-            .get(&line_index)
-            .map(|checkpoint| &checkpoint.state)
     }
 
     /// Return the current prepared span-window size.
@@ -458,7 +307,7 @@ fn bracket_column_is_code(spans: &[HighlightSpan], column: usize) -> bool {
 /// The search inspects raw text only, so it costs no lexing: it accepts the
 /// first line whose content begins in column zero with something other than a
 /// closing delimiter. The result is a starting hint that bounds how far a
-/// bracket replay must run; callers still resume from an exact checkpoint, so a
+/// bracket replay must run; callers still resume from a verified mode, so a
 /// hint that turns out to sit inside a string or comment costs only extra
 /// scanning rather than a wrong answer. Falls back to line zero.
 fn nearest_top_level_candidate(buffer: &TextBuffer, line_index: usize) -> usize {
@@ -725,20 +574,9 @@ impl SyntaxEngine {
         Self::default()
     }
 
-    /// Advance the document generation and normalize cached revisions on rollover.
+    /// Move to another generation, so that caches of the current text become stale.
     fn advance_generation(&mut self) {
-        if self.document.generation == u64::MAX {
-            // A rollover would otherwise reuse `u64::MAX` forever because the old
-            // saturating behavior could no longer distinguish refreshed lines from
-            // stale cached ones. Reset cached revisions first, then reserve `1`
-            // for the generation about to be produced by this open or edit.
-            for checkpoint in self.document.checkpoints.values_mut() {
-                checkpoint.state.revision = 0;
-            }
-            self.document.generation = 1;
-            return;
-        }
-        self.document.generation += 1;
+        self.document.generation = self.document.generation.wrapping_add(1);
     }
 
     /// Open a document, detect its profile, and fully lex it top-to-bottom.
@@ -749,8 +587,8 @@ impl SyntaxEngine {
             Some((profile, source)) => {
                 self.document.active_profile = Some(profile.id);
                 self.document.detection_source = source;
-                self.document.frontier.insert(0);
-                self.document.fully_lexed = false;
+                self.document.entry_states = RefCell::new(EntryStates::unlexed());
+                self.verify_through(buffer, profile, buffer.lines_count());
                 self.prepare_visible_lines(buffer, 0, 0);
             }
             None => {
@@ -761,14 +599,13 @@ impl SyntaxEngine {
         }
     }
 
-    /// Apply one buffer edit and mark the affected suffix dirty for re-lexing.
+    /// Apply one buffer edit to the saved lexer modes and drop the prepared window.
     pub(crate) fn apply_edit(&mut self, edit: BufferEdit) {
         self.advance_generation();
-        self.splice_line_caches(edit);
         match self.active_profile_definition() {
             Some(_) => {
-                self.document.frontier.insert(edit.start_line);
-                self.document.fully_lexed = false;
+                self.document.entry_states.get_mut().apply_edit(edit);
+                self.document.span_window.clear();
             }
             None => self.clear_plain_state(),
         }
@@ -815,18 +652,27 @@ impl SyntaxEngine {
         buffer: &TextBuffer,
         line_index: usize,
     ) -> Vec<HighlightSpan> {
-        self.replay_exact_line(buffer, line_index)
-            .map_or_else(Vec::new, |(_, parsed)| parsed.spans)
+        let mut spans = Vec::new();
+        if let Some(profile) = self.active_profile_definition() {
+            let target = line_index.min(buffer.lines_count().saturating_sub(1));
+            self.lex_lines(buffer, profile, target, target, |_, parsed| {
+                spans = parsed.spans;
+            });
+        }
+        spans
     }
 
-    /// Return the exact entry mode inherited by `line_index` without mutating caches.
+    /// Return the exact entry mode inherited by `line_index`, lexing only lines above it.
     pub(crate) fn exact_entry_mode_for_line(
         &self,
         buffer: &TextBuffer,
         line_index: usize,
     ) -> LineLexMode {
-        self.replay_exact_line(buffer, line_index)
-            .map_or(LineLexMode::Plain, |(entry_mode, _)| entry_mode)
+        let target = line_index.min(buffer.lines_count().saturating_sub(1));
+        self.active_profile_definition()
+            .map_or(LineLexMode::Plain, |profile| {
+                self.entry_mode_at(buffer, profile, target)
+            })
     }
 
     /// Return the open-bracket stack enclosing the start of `line_index`.
@@ -848,7 +694,7 @@ impl SyntaxEngine {
             return Vec::new();
         };
 
-        // Replay forward from a checkpoint, discarding the stack at every
+        // Replay forward from a saved entry, discarding the stack at every
         // top-level line. Because a top-level line sits at bracket depth zero by
         // definition, the surviving stack is exactly the one opened by the
         // construct that encloses the target line. Streaming the replay keeps
@@ -856,18 +702,20 @@ impl SyntaxEngine {
         //
         // The starting point is the nearest confirmed top-level line, which keeps
         // the replay proportional to one construct. Correctness never depends on
-        // that choice: the replay always resumes from a checkpoint whose carried
-        // lexer state is exact.
+        // that choice: the replay always resumes from a verified lexer mode.
+        self.verify_through(buffer, profile, line_index);
         let mut scan_start = self.nearest_top_level_line(buffer, line_index);
         loop {
-            let (checkpoint_line, checkpoint) = self
+            let start = self
                 .document
-                .checkpoint_before_or_at(scan_start.saturating_sub(1));
-            let mut entry_mode = checkpoint.state.entry_mode;
+                .entry_states
+                .borrow()
+                .verified_at_or_before(scan_start.saturating_sub(1));
+            let mut entry_mode = start.mode;
             let mut stack: Vec<BracketFrame> = Vec::new();
             // Line zero needs no earlier anchor: the document starts at depth zero.
-            let mut anchored = checkpoint_line == 0;
-            for scan_line in checkpoint_line..line_index {
+            let mut anchored = start.line == 0;
+            for scan_line in start.line..line_index {
                 let Some(text) = buffer.line_for_display_string(scan_line) else {
                     break;
                 };
@@ -875,16 +723,16 @@ impl SyntaxEngine {
                     stack.clear();
                     anchored = true;
                 }
-                let parsed = lex_profile_line_at(profile, &text, entry_mode, scan_line);
+                let parsed = self.lex_line(profile, &text, entry_mode, scan_line);
                 fold_line_bracket_frames(&text, &parsed.spans, scan_line, &mut stack);
                 entry_mode = parsed.exit_mode;
             }
             // Without a top-level line the scan began inside an unknown construct,
-            // so restart from an earlier checkpoint until one anchors the stack.
-            if anchored || checkpoint_line == 0 {
+            // so restart from an earlier saved entry until one anchors the stack.
+            if anchored || start.line == 0 {
                 return stack;
             }
-            scan_start = checkpoint_line;
+            scan_start = start.line;
         }
     }
 
@@ -910,7 +758,7 @@ impl SyntaxEngine {
     ///
     /// Candidate lines are found by raw text inspection, which costs no lexing,
     /// and each candidate is then confirmed by checking that it inherits no open
-    /// string or comment. Confirmation replays only from the nearest checkpoint,
+    /// string or comment. Confirmation replays only from the nearest saved entry,
     /// so rejecting a line such as the closing line of a multiline string stays
     /// cheap. Returns line zero when no candidate is confirmed.
     fn nearest_top_level_line(&self, buffer: &TextBuffer, line_index: usize) -> usize {
@@ -949,19 +797,16 @@ impl SyntaxEngine {
         if start > end {
             return LineLexMode::Plain;
         }
-        let mut entry_mode = if start == 0 {
-            LineLexMode::Plain
-        } else {
-            self.exact_exit_mode_for_line(buffer, start - 1)
-        };
-
-        // Replay only the edited range so callers can compare the inherited
-        // suffix state before and after one mutation without touching caches.
+        // Callers compare this mode before and after they change the text of the range, before
+        // they report the edit. Nothing learned inside the range may be saved until then.
+        let mut entry_mode = self.entry_mode_at(buffer, profile, start);
         for line_index in start..=end {
             let line = buffer
                 .line_for_display_string(line_index)
                 .expect("edited range line must exist");
-            entry_mode = lex_profile_line_at(profile, &line, entry_mode, line_index).exit_mode;
+            entry_mode = self
+                .lex_line(profile, &line, entry_mode, line_index)
+                .exit_mode;
         }
         entry_mode
     }
@@ -999,33 +844,18 @@ impl SyntaxEngine {
                 .collect();
         };
 
-        let (checkpoint_line, checkpoint) = self.document.checkpoint_before_or_at(start);
-        let mut entry_mode = checkpoint.state.entry_mode;
         let mut replayed = Vec::with_capacity(end - start + 1);
-
-        // Replay forward from the nearest checkpoint so callers get exact line
-        // state without perturbing the shared visible-line cache.
-        for line_index in checkpoint_line..=end {
-            let text = buffer
-                .line_for_display(line_index)
-                .expect("replayed line must exist");
-            let parse_text = buffer
-                .line_for_display_string(line_index)
-                .expect("replayed line must exist");
-            let parsed = lex_profile_line_at(profile, &parse_text, entry_mode, line_index);
-            let exit_mode = parsed.exit_mode;
-            if line_index >= start {
-                replayed.push(ReplayedLine {
-                    line_index,
-                    text,
-                    entry_mode,
-                    exit_mode,
-                    spans: parsed.spans,
-                });
-            }
-            entry_mode = exit_mode;
-        }
-
+        self.lex_lines(buffer, profile, start, end, |entry, parsed| {
+            replayed.push(ReplayedLine {
+                line_index: entry.line,
+                text: buffer
+                    .line_for_display(entry.line)
+                    .expect("replayed line must exist"),
+                entry_mode: entry.mode,
+                exit_mode: parsed.exit_mode,
+                spans: parsed.spans,
+            });
+        });
         replayed
     }
 
@@ -1038,7 +868,6 @@ impl SyntaxEngine {
     ) {
         if self.active_profile_definition().is_none() {
             self.document.span_window.clear();
-            self.document.fully_lexed = true;
             return;
         }
 
@@ -1048,8 +877,8 @@ impl SyntaxEngine {
         let margin = 16;
         let window_start = start_line.saturating_sub(margin);
         let window_end = (end_line + margin).min(line_count.saturating_sub(1));
-        let dirty_before_window = self.document.frontier_before_or_at(window_end);
-        if dirty_before_window.is_none() && self.document.window_covers(window_start, window_end) {
+        // Every edit clears the window, so a window that covers the lines is exact.
+        if self.document.window_covers(window_start, window_end) {
             return;
         }
 
@@ -1062,7 +891,7 @@ impl SyntaxEngine {
     /// Return one line's spans from a full relex of the document, ignoring caches.
     ///
     /// Tests use this as the independent oracle for cached spans: it never
-    /// consults checkpoints, so a stale or misplaced checkpoint shows up as a
+    /// consults saved modes, so a stale or misplaced one shows up as a
     /// mismatch instead of being reproduced by both sides.
     #[cfg(test)]
     pub(crate) fn full_document_spans_for_line(
@@ -1091,23 +920,30 @@ impl SyntaxEngine {
         self.document.generation
     }
 
-    /// Return whether the current document state is fully lexed and stable.
-    #[cfg(test)]
-    pub(crate) fn is_fully_lexed(&self) -> bool {
-        self.document.fully_lexed
+    /// Return whether an edit left lines whose lexer mode is still unverified.
+    ///
+    /// Returns `true` while `verify_slice` has work left, and `false` when every
+    /// saved mode is known to be exact.
+    pub(crate) fn has_unverified_lines(&self) -> bool {
+        self.document
+            .entry_states
+            .borrow()
+            .first_unverified()
+            .is_some()
     }
 
-    /// Reset the line-replay counter and return its previous value.
-    ///
-    /// Returns the total number of lines processed by `rebuild_window` since
-    /// the last call (or since engine creation), then resets the counter to
-    /// zero. Use this in tests to measure how much relexing work was done
-    /// without depending on wall-clock timing.
+    /// Verify up to `line_budget` of the lines that an edit left unverified.
+    pub(crate) fn verify_slice(&self, buffer: &TextBuffer, line_budget: usize) {
+        let first_unverified = self.document.entry_states.borrow().first_unverified();
+        if let (Some(profile), Some(line)) = (self.active_profile_definition(), first_unverified) {
+            self.verify_through(buffer, profile, line + line_budget);
+        }
+    }
+
+    /// Return how many lines were lexed since the last call.
     #[cfg(test)]
-    pub(crate) fn take_lines_replayed(&mut self) -> usize {
-        let count = self.document.lines_replayed;
-        self.document.lines_replayed = 0;
-        count
+    pub(crate) fn take_lines_lexed(&self) -> usize {
+        self.document.lines_lexed.take()
     }
 
     /// Return a shared reference to the full document state.
@@ -1116,75 +952,109 @@ impl SyntaxEngine {
         &self.document
     }
 
-    /// Compute the exact lexer state for one line for test assertions.
-    #[cfg(test)]
-    pub(crate) fn line_state_for_test(
-        &mut self,
-        buffer: &TextBuffer,
-        line_index: usize,
-    ) -> LineLexState {
-        let target = line_index.min(buffer.lines_count().max(1).saturating_sub(1));
-        let Some(profile) = self.active_profile_definition() else {
-            return LineLexState {
-                revision: self.document.generation,
-                ..LineLexState::default()
-            };
-        };
-        let (checkpoint_line, checkpoint) = self.document.checkpoint_before_or_at(target);
-        let mut entry_mode = checkpoint.state.entry_mode;
-
-        // Tests need the exact state for arbitrary lines even when that line is
-        // not itself stored as a sparse checkpoint.
-        for replay_line in checkpoint_line..=target {
-            let line = buffer
-                .line_for_display_string(replay_line)
-                .expect("line state replay target must exist");
-            let parsed = lex_profile_line_at(profile, &line, entry_mode, line_index);
-            let state = LineLexState {
-                entry_mode,
-                exit_mode: parsed.exit_mode,
-                revision: self.document.generation,
-                stable: true,
-            };
-            if replay_line == target {
-                return state;
-            }
-            entry_mode = state.exit_mode;
-        }
-
-        LineLexState::default()
+    /// Lex one line of the document, and count it for the tests that measure work.
+    fn lex_line(
+        &self,
+        profile: &'static LanguageProfile,
+        text: &str,
+        entry_mode: LineLexMode,
+        line: usize,
+    ) -> LineParseResult {
+        #[cfg(test)]
+        self.document
+            .lines_lexed
+            .set(self.document.lines_lexed.get() + 1);
+        lex_profile_line_at(profile, text, entry_mode, line)
     }
 
-    /// Replay one exact line from the nearest checkpoint without mutating caches.
-    fn replay_exact_line(
+    /// Lex the lines from a verified entry up to, but not including, `end`.
+    ///
+    /// Saves what it learns, passes every line to `visit`, and returns the entry mode of `end`.
+    fn lex_from(
         &self,
         buffer: &TextBuffer,
-        line_index: usize,
-    ) -> Option<(LineLexMode, LineParseResult)> {
-        let profile = self.active_profile_definition()?;
-        let target = line_index.min(buffer.lines_count().max(1).saturating_sub(1));
-        let (checkpoint_line, checkpoint) = self.document.checkpoint_before_or_at(target);
-        let mut entry_mode = checkpoint.state.entry_mode;
+        profile: &'static LanguageProfile,
+        start: LineEntry,
+        end: usize,
+        mut visit: impl FnMut(LineEntry, LineParseResult),
+    ) -> LineLexMode {
+        let states = &self.document.entry_states;
+        let mut mode = start.mode;
+        let mut stop = states.borrow().next_stop(start.line);
+        for line in start.line..end {
+            let text = buffer
+                .line_for_display_string(line)
+                .expect("lexed line must exist");
+            let parsed = self.lex_line(profile, &text, mode, line);
+            let entry = LineEntry { line, mode };
+            mode = parsed.exit_mode;
 
-        // Replaying from the nearest checkpoint keeps this exact while leaving
-        // the shared prepared span window untouched for later renders.
-        for replay_line in checkpoint_line..=target {
-            let line = buffer
-                .line_for_display_string(replay_line)
-                .expect("replayed line must exist while computing exact syntax state");
-            let parsed = lex_profile_line_at(profile, &line, entry_mode, replay_line);
-            if replay_line == target {
-                return Some((entry_mode, parsed));
+            // Most lines need no bookkeeping, and the record names the next one that does.
+            let below = line + 1;
+            if below == stop || below == end {
+                let learned = LineEntry { line: below, mode };
+                states.borrow_mut().learn(learned, buffer.lines_count());
+                stop = states.borrow().next_stop(below);
             }
-            entry_mode = parsed.exit_mode;
+            visit(entry, parsed);
         }
-        None
+        mode
     }
 
-    /// Return the exact exit mode for one logical line without mutating caches.
-    fn exact_exit_mode_for_line(&self, buffer: &TextBuffer, line_index: usize) -> LineLexMode {
-        self.replay_exact_line(buffer, line_index)
-            .map_or(LineLexMode::Plain, |(_, parsed)| parsed.exit_mode)
+    /// Lex until the entry mode of every line up to `last_line` is verified.
+    fn verify_through(
+        &self,
+        buffer: &TextBuffer,
+        profile: &'static LanguageProfile,
+        last_line: usize,
+    ) {
+        let line_count = buffer.lines_count();
+        let states = &self.document.entry_states;
+        // Each round lexes to the next saved mode. An equal mode there ends the divergence.
+        loop {
+            let first_unverified = states.borrow().first_unverified();
+            // A mark past the end of the document still needs a round, which removes it.
+            let mark = match first_unverified.map(|mark| mark.min(line_count)) {
+                Some(mark) if mark <= last_line => mark,
+                Some(_) | None => return,
+            };
+            let start = states.borrow().verified_at_or_before(mark - 1);
+            let stop = states.borrow().next_stop(start.line);
+            let end = stop.min(last_line).min(line_count);
+            self.lex_from(buffer, profile, start, end, |_, _| {});
+        }
+    }
+
+    /// Return the exact entry mode of `target`, lexing only lines above it.
+    fn entry_mode_at(
+        &self,
+        buffer: &TextBuffer,
+        profile: &'static LanguageProfile,
+        target: usize,
+    ) -> LineLexMode {
+        self.verify_through(buffer, profile, target);
+        let start = self
+            .document
+            .entry_states
+            .borrow()
+            .verified_at_or_before(target);
+        self.lex_from(buffer, profile, start, target, |_, _| {})
+    }
+
+    /// Lex the lines `start..=end` exactly and pass each of them to `visit`.
+    fn lex_lines(
+        &self,
+        buffer: &TextBuffer,
+        profile: &'static LanguageProfile,
+        start: usize,
+        end: usize,
+        visit: impl FnMut(LineEntry, LineParseResult),
+    ) {
+        let entry = LineEntry {
+            line: start,
+            mode: self.entry_mode_at(buffer, profile, start),
+        };
+        self.lex_from(buffer, profile, entry, end + 1, visit);
     }
 
     /// Replace the document with plain fallback state.
@@ -1200,7 +1070,7 @@ impl SyntaxEngine {
             .find(|profile| profile.id == active_id)
     }
 
-    /// Rebuild the prepared span window from the sparse checkpoint/frontier cache.
+    /// Lex the lines of the window and store their spans in the flat render cache.
     fn rebuild_window(
         &mut self,
         buffer: &TextBuffer,
@@ -1208,185 +1078,30 @@ impl SyntaxEngine {
         window_start: usize,
         window_end: usize,
     ) {
-        let line_count = buffer.lines_count().max(1);
-        let dirty_frontier = self.document.frontier_before_or_at(window_end);
-        let replay_start = dirty_frontier
-            .map(|frontier_line| frontier_line.min(window_start))
-            .unwrap_or(window_start)
-            .min(line_count.saturating_sub(1));
-        let (checkpoint_line, checkpoint) = self.document.checkpoint_before_or_at(replay_start);
-        let mut entry_mode = checkpoint.state.entry_mode;
-        let revision = self.document.generation;
         let mut window_ranges = Vec::with_capacity(window_end - window_start + 1);
         let mut window_spans = Vec::new();
-        let checkpoint_interval = 64;
-        let mut stabilized_after_dirty = false;
-
-        // Replay must begin at or before `window_start`; otherwise a dirty
-        // frontier inside the window would shift later spans onto earlier
-        // visible lines. The nearest checkpoint before that replay start gives
-        // us the entry lexer mode to resume from.
-        for line_index in checkpoint_line..line_count {
-            #[cfg(test)]
-            {
-                self.document.lines_replayed += 1;
-            }
-            let line = buffer
-                .line_for_display_string(line_index)
-                .expect("window rebuild line must exist");
-            let parsed = lex_profile_line_at(profile, &line, entry_mode, line_index);
-            let LineParseResult { spans, exit_mode } = parsed;
-            let state = LineLexState {
-                entry_mode,
-                exit_mode,
-                revision,
-                stable: true,
-            };
-            if line_index >= window_start && line_index <= window_end {
-                // Materialize visible spans directly into the flat render cache
-                // buffers so window rebuilds avoid one transient allocation per
-                // line in the prepared range.
+        let mut first_entry = None;
+        self.lex_lines(
+            buffer,
+            profile,
+            window_start,
+            window_end,
+            |entry, parsed| {
+                first_entry.get_or_insert(entry);
                 let start = window_spans.len();
-                window_spans.extend(spans);
-                let end = window_spans.len();
-                window_ranges.push(start..end);
-            }
+                window_spans.extend(parsed.spans);
+                window_ranges.push(start..window_spans.len());
+            },
+        );
 
-            // Checkpoint insertions are intentionally sparse. The window start
-            // pins the current viewport, and periodic restart points cap the
-            // replay distance for later windows or edits.
-            let matched_previous_checkpoint = dirty_frontier.is_some_and(|frontier_line| {
-                line_index > frontier_line
-                    && self
-                        .document
-                        .checkpoints
-                        .get(&line_index)
-                        .is_some_and(|checkpoint| {
-                            checkpoint.state.entry_mode == state.entry_mode
-                                && checkpoint.state.exit_mode == state.exit_mode
-                        })
-            });
-            if line_index == 0
-                // Keep line zero as the permanent root restart point.
-                || line_index == window_start
-                // Pin the window start so a nearby follow-up render can resume
-                // close to the viewport even if no periodic checkpoint lands there.
-                || (line_index >= checkpoint_line
-                    // Periodic checkpoints cap worst-case replay distance when
-                    // the viewport moves or an edit dirties a later suffix.
-                    && (line_index - checkpoint_line).is_multiple_of(checkpoint_interval))
-            {
-                self.document.checkpoints.insert(
-                    line_index,
-                    Checkpoint {
-                        state: state.clone(),
-                    },
-                );
-            }
-
-            // Once replay catches a previously cached state after the dirty
-            // frontier, the remaining suffix can keep reusing older sparse
-            // checkpoints because the carried multiline state has converged.
-            if matched_previous_checkpoint {
-                stabilized_after_dirty = true;
-            }
-            entry_mode = state.exit_mode;
-
-            // Stop as soon as the visible window is exact and the downstream
-            // suffix is known stable, or immediately after the requested window
-            // for fully clean viewport motion.
-            if stabilized_after_dirty && line_index >= window_end {
-                break;
-            }
-            if line_index == window_end && self.document.frontier_before_or_at(window_end).is_none()
-            {
-                break;
-            }
+        // Redraws of this window and scrolling near it start at its first line.
+        if let Some(entry) = first_entry {
+            self.document.entry_states.get_mut().pin(entry);
         }
-
         self.document
             .span_window
             .rebuild_flat(window_start, window_ranges, window_spans);
-        if stabilized_after_dirty || window_end + 1 >= line_count {
-            self.document.frontier.clear();
-            self.document.fully_lexed = true;
-        } else {
-            self.document.frontier = BTreeSet::from([window_end + 1]);
-            self.document.fully_lexed = false;
-        }
     }
-
-    /// Splice cached line metadata after one text edit.
-    ///
-    /// A splice inserts or removes lines in the middle, preserving the
-    /// untouched prefix and suffix. Sparse checkpoints and frontiers are keyed
-    /// by logical line number, so a splice only retargets those sparse keys
-    /// and invalidates the prepared span window instead of repairing a dense
-    /// whole-document span table.
-    fn splice_line_caches(&mut self, edit: BufferEdit) {
-        self.document.shift_after_edit(edit);
-    }
-}
-
-/// Shift sparse map keys after one middle line splice.
-fn shift_sparse_keys<T>(
-    entries: &mut BTreeMap<usize, T>,
-    remove_start: usize,
-    shift_from: usize,
-    delta: isize,
-) {
-    let mut shifted = BTreeMap::new();
-    let original = std::mem::take(entries);
-
-    // Sparse checkpoints are intentionally few, so rebuilding this map keeps
-    // splice handling simple without bringing dense per-line metadata back.
-    // Taking the original map first also drops stale entries unless they are
-    // deliberately reinserted into the rebuilt map.
-    for (line_index, value) in original {
-        if (remove_start..shift_from).contains(&line_index) {
-            continue;
-        }
-        let new_index = if line_index >= shift_from {
-            // Entries in the untouched suffix move by the splice delta so they
-            // keep pointing at the same logical content after the edit.
-            line_index.saturating_add_signed(delta)
-        } else {
-            // Prefix entries stay at the same logical line numbers.
-            line_index
-        };
-        shifted.insert(new_index, value);
-    }
-    *entries = shifted;
-}
-
-/// Shift sparse set keys after one middle line splice.
-fn shift_sparse_keys_set(
-    entries: &mut BTreeSet<usize>,
-    remove_start: usize,
-    shift_from: usize,
-    delta: isize,
-) {
-    let mut shifted = BTreeSet::new();
-    let original = std::mem::take(entries);
-
-    // Frontier markers are sparse like checkpoints, so rebuilding this set
-    // keeps splice work proportional to cached metadata instead of file size.
-    // Taking the original set first also drops stale entries unless they are
-    // deliberately reinserted into the rebuilt set.
-    for line_index in original {
-        if (remove_start..shift_from).contains(&line_index) {
-            continue;
-        }
-        let new_index = if line_index >= shift_from {
-            // Dirty markers after the splice follow the surviving suffix lines.
-            line_index.saturating_add_signed(delta)
-        } else {
-            // Dirty markers before the splice still refer to the same prefix.
-            line_index
-        };
-        shifted.insert(new_index);
-    }
-    *entries = shifted;
 }
 
 /// Captured opening metadata for one string literal.
@@ -2460,7 +2175,7 @@ mod tests {
         engine.open_document(Some(Path::new("sample.rs")), &buffer);
         engine.prepare_visible_lines(&buffer, 1, 1);
         assert_eq!(
-            engine.line_state_for_test(&buffer, 1).exit_mode,
+            exit_mode_of_line(&engine, &buffer, 1),
             LineLexMode::BlockComment {
                 style: nested_block_comment("/*", "*/"),
                 depth: 1
@@ -2476,117 +2191,68 @@ mod tests {
         });
         engine.prepare_visible_lines(&buffer, 2, 2);
 
-        assert_eq!(
-            engine.line_state_for_test(&buffer, 2).exit_mode,
-            LineLexMode::Plain
-        );
+        assert_eq!(exit_mode_of_line(&engine, &buffer, 2), LineLexMode::Plain);
     }
 
-    /// Verify that inserting a newline only relexes through the first unchanged tail line.
-    #[test]
-    fn test_insert_newline_stops_before_relexing_distant_tail_lines() {
-        let mut buffer =
-            TextBuffer::from_str("let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet delta = 4;\n");
-        let mut engine = SyntaxEngine::new();
-        engine.open_document(Some(Path::new("sample.rs")), &buffer);
-        let distant_revision = engine
-            .document_state()
-            .checkpoint_state(0)
-            .expect("line zero checkpoint")
-            .revision;
-
-        // Split the first line so the edit introduces a newly inserted logical line.
-        buffer.insert(4, "\n");
-        engine.apply_edit(BufferEdit {
-            start_line: 0,
-            old_end_line: 0,
-            new_end_line: 1,
-            may_change_later_line_state: false,
-        });
-        assert_eq!(
-            engine.document_state().frontier,
-            std::collections::BTreeSet::from([0])
-        );
-        engine.prepare_visible_lines(&buffer, 0, 1);
-
-        assert!(
-            engine
-                .document_state()
-                .checkpoint_state(0)
-                .expect("line zero checkpoint")
-                .revision
-                >= distant_revision
-        );
-        assert!(engine.is_fully_lexed());
+    /// Return the exact mode in which `line` leaves the lexer.
+    fn exit_mode_of_line(engine: &SyntaxEngine, buffer: &TextBuffer, line: usize) -> LineLexMode {
+        engine.replay_line_range(buffer, line, line)[0].exit_mode
     }
 
-    /// Verify that removing a newline only relexes through the first unchanged tail line.
-    #[test]
-    fn test_remove_newline_stops_before_relexing_distant_tail_lines() {
-        let mut buffer =
-            TextBuffer::from_str("let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet delta = 4;\n");
-        let mut engine = SyntaxEngine::new();
-        engine.open_document(Some(Path::new("sample.rs")), &buffer);
-        let distant_revision = engine
-            .document_state()
-            .checkpoint_state(0)
-            .expect("line zero checkpoint")
-            .revision;
-
-        // Merge the first two lines so the edit removes one logical line.
-        buffer.remove(14, 15);
-        engine.apply_edit(BufferEdit {
-            start_line: 0,
-            old_end_line: 1,
-            new_end_line: 0,
-            may_change_later_line_state: false,
-        });
-        engine.prepare_visible_lines(&buffer, 0, 0);
-
-        assert!(
-            engine
-                .document_state()
-                .checkpoint_state(0)
-                .expect("line zero checkpoint")
-                .revision
-                >= distant_revision
-        );
-        assert!(engine.is_fully_lexed());
+    /// Require that the prepared spans of `lines` agree with a full relex.
+    fn assert_prepared_lines_are_exact(
+        engine: &SyntaxEngine,
+        buffer: &TextBuffer,
+        lines: impl IntoIterator<Item = usize>,
+    ) {
+        for line in lines {
+            assert_eq!(
+                engine.spans_for_line(line),
+                engine.full_document_spans_for_line(buffer, line),
+                "line {line}"
+            );
+        }
     }
 
-    /// Verify generation rollover still distinguishes refreshed and stale lines.
+    /// Verify that edits which change no later line leave distant lines verified.
     #[test]
-    fn test_generation_rollover_resets_cached_revisions_before_relex() {
-        let mut buffer =
-            TextBuffer::from_str("let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet delta = 4;\n");
+    fn test_plain_edits_do_not_relex_distant_lines() {
+        // Each edit is a range of characters on the first two lines, and its replacement.
+        for (start, end, text) in [
+            (4, 4, "x"),
+            (4, 4, "\n"),
+            (14, 15, ""),
+            (4, 20, "a\nb\nc\n"),
+        ] {
+            let mut buffer = TextBuffer::from_str(&repeated_rust_lines(2_000));
+            let mut engine = SyntaxEngine::new();
+            engine.open_document(Some(Path::new("sample.rs")), &buffer);
+            engine.take_lines_lexed();
+            replace_text(&mut engine, &mut buffer, start, end, text);
+            engine.prepare_visible_lines(&buffer, 0, 5);
+            assert!(!engine.has_unverified_lines(), "after {text:?}");
+            assert_prepared_lines_are_exact(&engine, &buffer, 0..=5);
+
+            engine.prepare_visible_lines(&buffer, 1_900, 1_905);
+            assert_prepared_lines_are_exact(&engine, &buffer, 1_900..=1_905);
+            let lexed = engine.take_lines_lexed();
+            assert!(lexed <= 128, "{lexed} lines lexed after {text:?}");
+        }
+    }
+
+    /// Verify that an edit gets another generation even when the counter wraps around.
+    #[test]
+    fn test_generation_differs_after_the_counter_wraps() {
+        let mut buffer = TextBuffer::from_str("let alpha = 1;\nlet beta = 2;\n");
         let mut engine = SyntaxEngine::new();
         engine.open_document(Some(Path::new("sample.rs")), &buffer);
         engine.document.generation = u64::MAX;
-        for checkpoint in engine.document.checkpoints.values_mut() {
-            checkpoint.state.revision = u64::MAX;
-        }
-
-        // Split the first line so incremental relex stops at the first stable tail line.
-        buffer.insert(4, "\n");
-        engine.apply_edit(BufferEdit {
-            start_line: 0,
-            old_end_line: 0,
-            new_end_line: 1,
-            may_change_later_line_state: false,
-        });
-        assert!(!engine.is_fully_lexed());
         engine.prepare_visible_lines(&buffer, 0, 1);
 
-        assert_eq!(engine.generation(), 1);
-        assert_eq!(
-            engine
-                .document_state()
-                .checkpoint_state(0)
-                .expect("line zero checkpoint")
-                .revision,
-            1
-        );
-        assert!(engine.is_fully_lexed());
+        replace_text(&mut engine, &mut buffer, 0, 0, "// ");
+        assert_ne!(engine.generation(), u64::MAX);
+        engine.prepare_visible_lines(&buffer, 0, 1);
+        assert_prepared_lines_are_exact(&engine, &buffer, 0..=1);
     }
 
     /// Build one repeated Rust source body for cache-reuse tests.
@@ -2598,128 +2264,184 @@ mod tests {
         source
     }
 
-    /// Verify suffix checkpoints survive one plain edit whose exit mode is unchanged.
+    /// Verify that lines far below an opened comment do not use the modes saved for the old text.
     #[test]
-    fn test_plain_edit_preserves_shifted_suffix_checkpoints() {
+    fn test_opened_comment_reaches_far_lines() {
         let mut buffer = TextBuffer::from_str(&repeated_rust_lines(400));
         let mut engine = SyntaxEngine::new();
         engine.open_document(Some(Path::new("sample.rs")), &buffer);
         engine.prepare_visible_lines(&buffer, 160, 165);
-        assert!(
-            engine.document_state().checkpoint_state(128).is_some(),
-            "far-window preparation should seed one later periodic checkpoint"
-        );
 
-        buffer.insert(4, "x");
-        engine.apply_edit(BufferEdit {
-            start_line: 0,
-            old_end_line: 0,
-            new_end_line: 0,
-            may_change_later_line_state: false,
-        });
-
-        assert!(
-            engine.document_state().checkpoint_state(128).is_some(),
-            "plain edits should keep later suffix checkpoints available"
-        );
-    }
-
-    /// Verify stateful edits still discard later suffix checkpoints.
-    #[test]
-    fn test_stateful_edit_invalidates_shifted_suffix_checkpoints() {
-        let mut buffer = TextBuffer::from_str(&repeated_rust_lines(400));
-        let mut engine = SyntaxEngine::new();
-        engine.open_document(Some(Path::new("sample.rs")), &buffer);
+        replace_text(&mut engine, &mut buffer, 0, 0, "/*\n");
+        assert!(engine.has_unverified_lines());
         engine.prepare_visible_lines(&buffer, 160, 165);
-        assert!(
-            engine.document_state().checkpoint_state(128).is_some(),
-            "far-window preparation should seed one later periodic checkpoint"
-        );
-
-        buffer.insert(0, "/*\n");
-        engine.apply_edit(BufferEdit {
-            start_line: 0,
-            old_end_line: 0,
-            new_end_line: 1,
-            may_change_later_line_state: true,
-        });
-
-        assert!(
-            engine.document_state().checkpoint_state(128).is_none(),
-            "stateful edits should rebuild later suffix checkpoints from replay"
-        );
+        assert_eq!(engine.spans_for_line(160)[0].class, SyntaxClass::Comment);
+        assert_prepared_lines_are_exact(&engine, &buffer, 160..=165);
     }
 
-    /// Count lines replayed during a far-window scroll sequence after editing one earlier line.
-    ///
-    /// Returns the number of lines processed inside `rebuild_window` across all
-    /// `prepare_visible_lines` calls in the scroll loop, so the caller can
-    /// compare algorithmic work between the stateful and non-stateful paths.
-    fn far_window_scroll_lines_replayed(
-        edit_line: usize,
-        insert_col: usize,
-        text: &str,
-        stateful: bool,
-    ) -> usize {
-        let mut buffer = TextBuffer::from_str(&repeated_rust_lines(5_000));
-        let mut engine = SyntaxEngine::new();
-        engine.open_document(Some(Path::new("sample.rs")), &buffer);
-        engine.prepare_visible_lines(&buffer, 4_096, 4_102);
-        let insert_at = buffer.line_to_char(edit_line) + insert_col;
-        buffer.insert(insert_at, text);
-        engine.apply_edit(BufferEdit {
-            start_line: edit_line,
-            old_end_line: edit_line,
-            new_end_line: edit_line,
-            may_change_later_line_state: stateful,
-        });
+    /// Verify that scrolling far below an edit lexes about one window per step.
+    #[test]
+    fn test_edits_do_not_slow_down_scrolling_far_below() {
+        for text in ["x", "\"\"", "/* a */"] {
+            let mut buffer = TextBuffer::from_str(&repeated_rust_lines(5_000));
+            let mut engine = SyntaxEngine::new();
+            engine.open_document(Some(Path::new("sample.rs")), &buffer);
 
-        // Discard any lines counted during setup so only the scroll loop is measured.
-        engine.take_lines_replayed();
-
-        for first_visible in (4_096..=4_144).step_by(4) {
-            engine.prepare_visible_lines(&buffer, first_visible, first_visible + 6);
+            // Report every edit as one that may change later lines, which is the slow case.
+            let start_line = 2_048;
+            buffer.insert(buffer.line_to_char(start_line) + 4, text);
+            engine.apply_edit(BufferEdit {
+                start_line,
+                old_end_line: start_line,
+                new_end_line: start_line,
+                may_change_later_line_state: true,
+            });
+            engine.take_lines_lexed();
+            for first_visible in (4_096..=4_144).step_by(4) {
+                engine.prepare_visible_lines(&buffer, first_visible, first_visible + 6);
+            }
+            let lexed = engine.take_lines_lexed();
+            assert!(lexed <= 13 * 64, "{lexed} lines lexed after {text}");
         }
-        engine.take_lines_replayed()
     }
 
-    /// Verify non-stateful edits keep post-edit far-window scrolling faster than stateful edits.
+    /// Verify that slices are short, reach the end of the document, and then find nothing to do.
     #[test]
-    fn test_plain_edit_keeps_far_window_prepare_fast() {
-        let safe_lines = far_window_scroll_lines_replayed(2_048, 4, "x", false);
-        let forced_invalidation_lines = far_window_scroll_lines_replayed(2_048, 4, "x", true);
-
-        // Non-stateful edits must do meaningfully less replay work than
-        // stateful edits. The early-exit path fires when replay matches a
-        // preserved suffix checkpoint, making the non-stateful case do less
-        // than 90% of the stateful work. Exact numbers vary with the
-        // checkpoint interval and file size, but the ratio is stable.
-        assert!(
-            safe_lines * 10 < forced_invalidation_lines * 9,
-            "plain-token edits should replay far fewer lines than forced invalidation: \
-             safe={safe_lines}, forced={forced_invalidation_lines}"
-        );
-
-        // After a non-stateful edit the suffix checkpoints are intact, so the
-        // first scroll step must converge immediately and mark the document
-        // fully lexed.
+    fn test_slices_verify_the_rest_of_the_document() {
         let mut buffer = TextBuffer::from_str(&repeated_rust_lines(5_000));
         let mut engine = SyntaxEngine::new();
         engine.open_document(Some(Path::new("sample.rs")), &buffer);
-        engine.prepare_visible_lines(&buffer, 4_096, 4_102);
-        let insert_at = buffer.line_to_char(2_048) + 4;
-        buffer.insert(insert_at, "x");
+        replace_text(&mut engine, &mut buffer, 0, 0, "\"");
+        engine.take_lines_lexed();
+
+        let mut slices = 0;
+        while engine.has_unverified_lines() {
+            engine.verify_slice(&buffer, 256);
+            let lexed = engine.take_lines_lexed();
+            assert!(lexed <= 256 + 16, "{lexed} lines lexed by one slice");
+            slices += 1;
+            assert!(slices <= 20, "the slices do not reach the end");
+        }
+        engine.prepare_visible_lines(&buffer, 4_900, 4_905);
+        assert_prepared_lines_are_exact(&engine, &buffer, 4_900..=4_905);
+        let lexed = engine.take_lines_lexed();
+        assert!(lexed <= 64, "{lexed} lines lexed after the last slice");
+    }
+
+    /// Verify that opening a string on the last line leaves no work that never ends.
+    #[test]
+    fn test_slice_finishes_an_edit_of_the_last_line() {
+        let mut buffer = TextBuffer::from_str("let alpha = 1;\nlet beta = 2;");
+        let mut engine = SyntaxEngine::new();
+        engine.open_document(Some(Path::new("sample.rs")), &buffer);
+        let end = buffer.chars_count();
+        replace_text(&mut engine, &mut buffer, end, end, "\"");
+        engine.verify_slice(&buffer, 256);
+        assert!(!engine.has_unverified_lines());
+    }
+
+    /// Verify lookups against a full relex while random edits open and close strings and comments.
+    #[test]
+    fn test_random_edits_match_a_full_relex() {
+        let pieces = [
+            "", "", "", "\"", "\"", "/*", "*/", "\n", "x", "// ", "\"\n", "r#\"", "\"#", "\n\n\n",
+            "/* a */",
+        ];
+        for seed in 1..=40_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |bound: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) as usize % bound
+            };
+            let mut buffer = TextBuffer::from_str(&"let a = \"b\"; /* c */ f(1);\n".repeat(120));
+            let mut engine = SyntaxEngine::new();
+            engine.open_document(Some(Path::new("sample.rs")), &buffer);
+            for step in 0..40 {
+                let start = random(buffer.chars_count());
+                let text = pieces[random(pieces.len())];
+                // An empty piece stands for a removal, which may span a few lines.
+                let removed = if text.is_empty() { 1 + random(90) } else { 0 };
+                let end = (start + removed).min(buffer.chars_count());
+                replace_text(&mut engine, &mut buffer, start, end, text);
+
+                // Every kind of lookup leaves other lines verified, so mix them at random.
+                let last_line = buffer.lines_count() - 1;
+                let line = random(last_line + 1);
+                match random(5) {
+                    0 => engine.verify_slice(&buffer, 1 + random(200)),
+                    1 => {
+                        engine.prepare_visible_lines(&buffer, line, line + 20);
+                        let shown = line..=(line + 20).min(last_line);
+                        assert_prepared_lines_are_exact(&engine, &buffer, shown.step_by(5));
+                    }
+                    2 => assert_eq!(
+                        engine.compute_spans_for_line(&buffer, line),
+                        engine.full_document_spans_for_line(&buffer, line),
+                        "seed {seed}, step {step}, line {line}"
+                    ),
+                    3 => {
+                        // A new engine has lexed the whole text without any edit.
+                        let mut fresh = SyntaxEngine::new();
+                        fresh.open_document(Some(Path::new("sample.rs")), &buffer);
+                        assert_eq!(
+                            engine.enclosing_bracket_stack(&buffer, line),
+                            fresh.enclosing_bracket_stack(&buffer, line),
+                            "seed {seed}, step {step}, line {line}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Replace the characters `start..end` with `text`, in the order in which the editor does it.
+    fn replace_text(
+        engine: &mut SyntaxEngine,
+        buffer: &mut TextBuffer,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) {
+        let start_line = buffer.char_to_line(start);
+        let old_end_line = buffer.char_to_line(end);
+        let old_exit_mode = engine.exit_mode_for_range(buffer, start_line, old_end_line);
+        buffer.remove(start, end);
+        buffer.insert(start, text);
+
+        // The engine still describes the old text while the editor asks for the new exit mode.
+        let new_end_line = buffer.char_to_line(start + text.chars().count());
+        let new_exit_mode = engine.exit_mode_for_range(buffer, start_line, new_end_line);
         engine.apply_edit(BufferEdit {
-            start_line: 2_048,
-            old_end_line: 2_048,
-            new_end_line: 2_048,
-            may_change_later_line_state: false,
+            start_line,
+            old_end_line,
+            new_end_line,
+            may_change_later_line_state: old_exit_mode != new_exit_mode,
         });
-        engine.prepare_visible_lines(&buffer, 4_096, 4_102);
-        assert!(
-            engine.is_fully_lexed(),
-            "non-stateful edits should converge to fully-lexed after one far-window prepare"
-        );
+    }
+
+    /// Verify that typing a string in a long document lexes only lines near the screen.
+    #[test]
+    fn test_typing_a_string_lexes_only_near_the_screen() {
+        let mut buffer = TextBuffer::from_str(&repeated_rust_lines(20_000));
+        let mut engine = SyntaxEngine::new();
+        engine.open_document(Some(Path::new("sample.rs")), &buffer);
+        engine.prepare_visible_lines(&buffer, 100, 150);
+        for (column, text) in ["\"", "a", "\""].into_iter().enumerate() {
+            engine.take_lines_lexed();
+            let position = buffer.line_to_char(120) + column;
+            replace_text(&mut engine, &mut buffer, position, position, text);
+            engine.prepare_visible_lines(&buffer, 100, 150);
+            let lexed = engine.take_lines_lexed();
+            assert!(lexed <= 256, "{lexed} lines lexed after typing {text}");
+        }
+
+        // The closed string leaves the text below in the state that it had before.
+        engine.prepare_visible_lines(&buffer, 19_900, 19_950);
+        let lexed = engine.take_lines_lexed();
+        assert!(lexed <= 512, "{lexed} lines lexed by the jump to the end");
     }
 
     /// Verify that nested D block comments retain depth correctly.
@@ -2730,14 +2452,14 @@ mod tests {
         engine.open_document(Some(Path::new("sample.d")), &buffer);
         engine.prepare_visible_lines(&buffer, 2, 2);
         assert_eq!(
-            engine.line_state_for_test(&buffer, 1).exit_mode,
+            exit_mode_of_line(&engine, &buffer, 1),
             LineLexMode::BlockComment {
                 style: nested_block_comment("/+", "+/"),
                 depth: 1
             }
         );
         assert_eq!(
-            engine.line_state_for_test(&buffer, 2).exit_mode,
+            exit_mode_of_line(&engine, &buffer, 2),
             LineLexMode::BlockComment {
                 style: nested_block_comment("/+", "+/"),
                 depth: 1
@@ -2751,7 +2473,7 @@ mod tests {
         let mut source = String::from("/* open comment\n");
 
         // The regression only shows up after the prepared window moves far enough
-        // to rebuild from sparse checkpoints rather than the initial viewport.
+        // to rebuild from a saved lexer mode rather than the initial viewport.
         for _ in 0..199 {
             source.push_str("comment body\n");
         }

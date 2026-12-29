@@ -1,4 +1,4 @@
-//! Run the file-picker performance gate by benchmarking two commits on one machine.
+//! Run the performance gate by benchmarking two commits on one machine.
 //!
 //! The gate builds the perf-gate test binary once for the current checkout and
 //! once for the commit it is based on, measures them in alternating rounds, and
@@ -17,8 +17,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// The perf-gate test that writes one measurement per invocation.
-const MEASUREMENT_TEST: &str = "dialogs::file_picker::tests::test_scan_git_perf_gate";
+/// The perf-gate tests, each of which writes one file of measurements per invocation.
+///
+/// A build that lacks one of them runs no test for it, and so reports no metric.
+const MEASUREMENT_TESTS: [&str; 2] = [
+    "dialogs::file_picker::tests::test_scan_git_perf_gate",
+    "render::tests::test_frame_perf_gate",
+];
 
 /// How many times each build is measured when `--rounds` is not given.
 const DEFAULT_ROUNDS: u32 = 3;
@@ -217,7 +222,12 @@ fn reset_directory(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|error| format!("create {}: {error}", path.display()))
 }
 
-/// Measure both builds, alternating between them on every round.
+/// Return the file in `directory` that receives what `test` measures in `round`.
+fn measurement_path(directory: &Path, test: &str, round: u32) -> PathBuf {
+    directory.join(format!("{}-round-{round}.json", test.replace("::", "-")))
+}
+
+/// Measure both builds, alternating between them for every test of every round.
 fn measure_rounds(
     baseline_binary: &Path,
     candidate_binary: &Path,
@@ -225,23 +235,24 @@ fn measure_rounds(
     rounds: u32,
 ) -> Result<(), String> {
     for round in 1..=rounds {
-        // Alternating means a runner that slows down partway through the job
-        // penalizes both sides rather than only the one measured last.
-        for (binary, directory) in [
-            (baseline_binary, &directories.baseline),
-            (candidate_binary, &directories.candidate),
-        ] {
-            let output_path = directory.join(format!("round-{round}.json"));
-            let status = Command::new(binary)
-                .args([MEASUREMENT_TEST, "--exact"])
-                .env("ORDEX_PERF_OUTPUT", &output_path)
-                .status()
-                .map_err(|error| format!("run {}: {error}", binary.display()))?;
-            if !status.success() {
-                return Err(format!(
-                    "{} reported a failing measurement",
-                    binary.display()
-                ));
+        for test in MEASUREMENT_TESTS {
+            // Alternating means a runner that slows down partway through the job
+            // penalizes both sides rather than only the one measured last.
+            for (binary, directory) in [
+                (baseline_binary, &directories.baseline),
+                (candidate_binary, &directories.candidate),
+            ] {
+                let status = Command::new(binary)
+                    .args([test, "--exact"])
+                    .env(
+                        "ORDEX_PERF_OUTPUT",
+                        measurement_path(directory, test, round),
+                    )
+                    .status()
+                    .map_err(|error| format!("run {}: {error}", binary.display()))?;
+                if !status.success() {
+                    return Err(format!("{} failed to measure {test}", binary.display()));
+                }
             }
         }
     }
@@ -444,6 +455,20 @@ mod tests {
             .iter()
             .map(|(metric, milliseconds)| ((*metric).to_string(), *milliseconds))
             .collect()
+    }
+
+    /// Verify that no test or round overwrites the measurements of another.
+    #[test]
+    fn test_every_test_and_round_writes_its_own_file() {
+        let paths = MEASUREMENT_TESTS
+            .iter()
+            .flat_map(|test| (1..=2).map(|round| measurement_path(Path::new("out"), test, round)))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(paths.len(), MEASUREMENT_TESTS.len() * 2);
+        assert!(paths.iter().all(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        }));
     }
 
     #[test]
