@@ -885,6 +885,25 @@ enum LookupRequest {
     },
 }
 
+impl LookupRequest {
+    /// Return whether a partial answer to this request would do harm.
+    ///
+    /// Returns `true` when an answer only counts once the whole workspace is loaded, and `false`
+    /// when whatever a loading server already knows is worth using.
+    fn needs_loaded_workspace(&self) -> bool {
+        match self {
+            // Applying a partial rename leaves the other files with the old name.
+            Self::Rename { .. } => true,
+            Self::Definition(_)
+            | Self::References(_)
+            | Self::Hover(_)
+            | Self::SignatureHelp { .. }
+            | Self::Completion { .. }
+            | Self::CodeAction { .. } => false,
+        }
+    }
+}
+
 /// One lookup request together with the document snapshot it answers for.
 struct LookupCommand {
     /// Canonical path of the document the request is about.
@@ -1554,7 +1573,7 @@ impl SessionClient {
         )
     }
 
-    /// Run one lookup, asking again while answers stay empty or fail transiently.
+    /// Run one lookup, asking again while answers stay empty or partial, or fail transiently.
     ///
     /// - `document`: the editor's snapshot of the document the lookup is about.
     /// - `force_full_sync`: send that snapshot's whole text, even when the server has its version.
@@ -1576,12 +1595,16 @@ impl SessionClient {
     ) -> Result<T, SessionError> {
         let mut attempts = LookupAttempts::new(document, force_full_sync, budget);
         loop {
-            let reply = self.lookup(&mut attempts, request())?;
+            let request = request();
+            let needs_loaded_workspace = request.needs_loaded_workspace();
+            let reply = self.lookup(&mut attempts, request)?;
             match reply.response {
                 Ok(result) => {
                     let answer = parse(result, reply.applied_edit)?;
                     let synced_for_lookup = attempts.synced_for_lookup();
-                    if is_empty(&answer)
+                    let partial = needs_loaded_workspace
+                        && reply.context.readiness.workspace_loading_since.is_some();
+                    if (partial || is_empty(&answer))
                         && self.retry_empty_lookup(&mut attempts, synced_for_lookup)?
                     {
                         continue;
@@ -1881,10 +1904,10 @@ impl SessionClient {
         result
     }
 
-    /// Wait before re-asking one lookup that answered empty, when that is still worth it.
+    /// Wait before re-asking one lookup whose answer was empty or partial, when that is still worth it.
     ///
     /// Returns `true` when the caller should ask again, and `false` once the
-    /// empty answer is final. Waiting is safe because only worker threads hold a `SessionClient`.
+    /// answer is final. Waiting is safe because only worker threads hold a `SessionClient`.
     fn retry_empty_lookup(
         &self,
         attempts: &mut LookupAttempts<'_>,
